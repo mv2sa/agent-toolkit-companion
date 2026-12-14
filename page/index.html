@@ -111,6 +111,71 @@
         gap: 0.65rem;
         align-items: end;
       }
+      .controls-grid > div {
+        min-inline-size: 0;
+      }
+      #app .model-trigger, #app .variant-select {
+        inline-size: 100%;
+      }
+      #app .model-trigger::after {
+        content: '';
+        flex: none;
+        inline-size: 0.45em;
+        block-size: 0.45em;
+        border: solid currentColor;
+        border-width: 0 1px 1px 0;
+        transform: rotate(45deg);
+      }
+      #app .variant-select {
+        appearance: auto;
+      }
+      #model-picker {
+        position: fixed;
+        inset: auto;
+        top: var(--picker-top, 0px);
+        left: var(--picker-left, 0px);
+        width: var(--picker-width, 100%);
+        height: var(--picker-height, 100dvh);
+        max-width: none;
+        max-height: none;
+        margin: 0;
+        padding: 0;
+        border: 0;
+        background: var(--oc-bg);
+        color: var(--oc-fg);
+        overflow: auto;
+        overscroll-behavior: contain;
+      }
+      #model-picker::backdrop { background: var(--oc-bg); }
+      .picker-content {
+        display: flex;
+        flex-direction: column;
+        gap: 0.65rem;
+        max-inline-size: 56rem;
+        height: 100%;
+        margin-inline: auto;
+        padding: max(0.75rem, env(safe-area-inset-top)) max(0.75rem, env(safe-area-inset-right))
+          max(0.75rem, env(safe-area-inset-bottom)) max(0.75rem, env(safe-area-inset-left));
+      }
+      .picker-header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 0.5rem;
+      }
+      .picker-header h2 { font-size: 1.1rem; }
+      .picker-header, #model-search-slot { flex-shrink: 0; }
+      #model-results {
+        flex: 1;
+        min-block-size: 5rem;
+        overflow: auto;
+        overscroll-behavior: contain;
+      }
+      #model-results .oc-sdk-row { min-block-size: 44px; }
+      #model-results :is(.oc-sdk-row-title, .oc-sdk-row-sub) {
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
       .card-actions {
         display: flex;
         flex-wrap: wrap;
@@ -150,7 +215,8 @@
         .controls-grid { grid-template-columns: minmax(0, 1fr); }
       }
       @media (pointer: coarse) {
-        .card-actions button { min-block-size: 44px; }
+        .card-actions button, #app .model-trigger, #app .variant-select, #model-picker button { min-block-size: 44px; }
+        #model-picker input, #app .variant-select { font-size: max(16px, 1rem); }
       }
     </style>
   </head>
@@ -205,6 +271,19 @@
         <span id="catalog-refresh-slot"></span>
       </footer>
     </main>
+    <dialog id="model-picker" class="oc-sdk" aria-labelledby="model-picker-title" aria-describedby="model-picker-context">
+      <div class="picker-content">
+        <header class="picker-header">
+          <div>
+            <h2 id="model-picker-title">Choose model</h2>
+            <p id="model-picker-context" class="muted"></p>
+          </div>
+          <div id="model-cancel-slot"></div>
+        </header>
+        <div id="model-search-slot"></div>
+        <div id="model-results"></div>
+      </div>
+    </dialog>
     <script src="main.js"></script>
   </body>
 </html>
