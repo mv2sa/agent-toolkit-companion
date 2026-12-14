@@ -1,17 +1,16 @@
 import { connectHost } from '@openchamber/sdk';
 import {
   applyHostReady,
+  filterSelectOptions,
   mountBadge,
   mountBanner,
   mountButton,
-  mountSelect,
-  mountTextField,
+  mountList,
+  mountSearchField,
   type BadgeHandle,
   type BannerHandle,
   type ButtonHandle,
-  type SelectHandle,
   type SelectOption,
-  type TextFieldHandle,
 } from '@openchamber/sdk/ui';
 import {
   COMMON_VARIANTS,
@@ -31,8 +30,6 @@ interface ModelCardProps {
   title: string;
   description: string;
   savedModel: string | null;
-  catalogModels: readonly string[];
-  catalogAvailable: boolean;
   onSave: (target: string, nextModel: string | null) => Promise<void>;
 }
 
@@ -63,7 +60,194 @@ function buildVariantOptions(currentVariant: string): SelectOption[] {
   }));
 }
 
-function mountModelCard(parent: HTMLElement, initial: ModelCardProps) {
+interface ModelChoice {
+  trigger: HTMLButtonElement;
+  title: string;
+  current: string | null;
+  onSelect: (id: string) => void;
+}
+
+function mountModelPicker() {
+  const dialog = document.querySelector<HTMLDialogElement>('#model-picker')!;
+  const context = dialog.querySelector<HTMLElement>('#model-picker-context')!;
+  const searchSlot = dialog.querySelector<HTMLElement>('#model-search-slot')!;
+  const results = dialog.querySelector<HTMLElement>('#model-results')!;
+  const viewport = window.visualViewport;
+  let choice: ModelChoice | null = null;
+  let models: readonly string[] = [];
+  let matches: SelectOption[] = [];
+  let query = '';
+  let keyboard = 0;
+  let layoutWidth = 0;
+  let layoutHeight = 0;
+
+  const cancel = mountButton(dialog.querySelector('#model-cancel-slot')!, {
+    label: 'Cancel', variant: 'outline', onClick: close,
+  });
+  const search = mountSearchField(searchSlot, {
+    label: 'Search or enter model ID',
+    placeholder: 'Search or enter provider/model',
+    value: '',
+    onChange(value) {
+      query = value;
+      search.update({ value });
+      renderResults();
+    },
+  });
+  const input = searchSlot.querySelector('input')!;
+  input.autocapitalize = 'none';
+  input.setAttribute('autofocus', '');
+  const list = mountList(results, {
+    items: [], ariaLabel: 'Model search results', emptyText: 'No matching models.', onSelect: select,
+  });
+  const listbox = results.querySelector<HTMLElement>('[role="listbox"]')!;
+
+  function renderResults() {
+    if (!choice) return;
+    const selected = choice.current ?? INHERIT_OPTION_ID;
+    matches = filterSelectOptions(buildModelOptions(models, choice.current), query);
+    const entered = query.trim();
+    if (isValidModelRef(entered) && !matches.some(({ id }) => id === entered)) {
+      matches.unshift({ id: entered, label: entered, hint: 'Use entered model ID' });
+    }
+    list.update({
+      items: matches.map(({ id, label, hint }) => ({
+        id, title: label, subtitle: hint, meta: id === selected ? 'Current' : undefined,
+      })),
+      selectedId: matches.some(({ id }) => id === selected) ? selected : null,
+    });
+  }
+
+  function fitViewport() {
+    if (!dialog.open) return;
+    // The host may already have resized the iframe for the keyboard. Use its
+    // inset as a cap on the original height, rather than subtracting it twice.
+    if (layoutWidth !== window.innerWidth) {
+      layoutWidth = window.innerWidth;
+      layoutHeight = window.innerHeight;
+    }
+    layoutHeight = Math.max(layoutHeight, window.innerHeight);
+    const root = document.documentElement;
+    const left = viewport?.offsetLeft ?? 0;
+    const top = viewport?.offsetTop ?? 0;
+    const keyboardCap = keyboard > 0 && keyboard < layoutHeight ? layoutHeight - keyboard : Infinity;
+    const width = Math.min(viewport?.width || root.clientWidth, root.clientWidth - left);
+    const height = Math.min(viewport?.height || root.clientHeight, root.clientHeight - top, keyboardCap);
+    dialog.style.setProperty('--picker-left', `${left}px`);
+    dialog.style.setProperty('--picker-top', `${top}px`);
+    dialog.style.setProperty('--picker-width', `${width}px`);
+    dialog.style.setProperty('--picker-height', `${height}px`);
+  }
+
+  function close() {
+    const trigger = choice?.trigger;
+    choice = null;
+    dialog.close();
+    trigger?.setAttribute('aria-expanded', 'false');
+    if (trigger?.isConnected && !trigger.disabled) trigger.focus({ preventScroll: true });
+  }
+
+  function select(id: string) {
+    const onSelect = choice?.onSelect;
+    close();
+    onSelect?.(id);
+  }
+
+  function onKeyDown(event: KeyboardEvent) {
+    if (event.isComposing) return;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    } else if (event.target === input && event.key === 'Enter' && query.trim() && matches.length > 0) {
+      event.preventDefault();
+      select(matches.find(({ id }) => id === query.trim())?.id ?? matches[0].id);
+    } else if (event.target === input && (event.key === 'ArrowDown' || event.key === 'ArrowUp') && matches.length > 0) {
+      event.preventDefault();
+      listbox.focus({ preventScroll: true });
+      listbox.dispatchEvent(new KeyboardEvent('keydown', { key: event.key }));
+    }
+  }
+
+  function onCancel(event: Event) {
+    event.preventDefault();
+    close();
+  }
+
+  dialog.addEventListener('keydown', onKeyDown, true);
+  dialog.addEventListener('cancel', onCancel);
+  window.addEventListener('resize', fitViewport);
+  viewport?.addEventListener('resize', fitViewport);
+  viewport?.addEventListener('scroll', fitViewport);
+
+  return {
+    open(next: ModelChoice) {
+      choice = next;
+      query = '';
+      context.textContent = next.title;
+      search.update({ value: '' });
+      list.update({ items: [], selectedId: null });
+      renderResults();
+      layoutWidth = window.innerWidth;
+      layoutHeight = window.innerHeight;
+      next.trigger.setAttribute('aria-expanded', 'true');
+      dialog.showModal();
+      fitViewport();
+      results.scrollTop = 0;
+      input.focus({ preventScroll: true });
+    },
+    updateCatalog(next: readonly string[]) {
+      if (models === next) return;
+      models = next;
+      if (dialog.open) renderResults();
+    },
+    updateKeyboard(inset: number) {
+      keyboard = inset;
+      fitViewport();
+    },
+    closeFor(trigger: HTMLButtonElement) {
+      if (choice?.trigger === trigger) close();
+    },
+    dispose() {
+      close();
+      dialog.removeEventListener('keydown', onKeyDown, true);
+      dialog.removeEventListener('cancel', onCancel);
+      window.removeEventListener('resize', fitViewport);
+      viewport?.removeEventListener('resize', fitViewport);
+      viewport?.removeEventListener('scroll', fitViewport);
+      search.dispose();
+      list.dispose();
+      cancel.dispose();
+    },
+  };
+}
+
+function appendSelect(parent: HTMLElement, label: string): HTMLSelectElement {
+  const field = document.createElement('label');
+  field.className = 'oc-sdk oc-sdk-field';
+  const caption = document.createElement('span');
+  caption.className = 'oc-sdk-field-label';
+  caption.textContent = label;
+  const select = document.createElement('select');
+  select.className = 'oc-sdk-input variant-select';
+  field.append(caption, select);
+  parent.append(field);
+  return select;
+}
+
+function syncSelect(select: HTMLSelectElement, options: readonly SelectOption[], value: string) {
+  const labels = options.map(({ label, hint }) => hint ? `${label} (${hint})` : label);
+  const sameOptions = select.options.length === options.length && options.every((option, index) => {
+    const current = select.options[index];
+    return current.value === option.id && current.text === labels[index];
+  });
+  if (!sameOptions) {
+    select.replaceChildren(...options.map((option, index) => new Option(labels[index], option.id)));
+  }
+  if (select.value !== value) select.value = value;
+}
+
+function mountModelCard(parent: HTMLElement, initial: ModelCardProps, picker: ReturnType<typeof mountModelPicker>) {
   const card = document.createElement('article');
   card.className = 'card';
 
@@ -83,11 +267,22 @@ function mountModelCard(parent: HTMLElement, initial: ModelCardProps) {
   const controls = document.createElement('div');
   controls.className = 'controls-grid';
   const modelSlot = document.createElement('div');
+  modelSlot.className = 'oc-sdk oc-sdk-select';
+  const modelLabel = document.createElement('span');
+  modelLabel.className = 'oc-sdk-field-label';
+  modelLabel.textContent = 'Model';
+  const modelTrigger = document.createElement('button');
+  modelTrigger.type = 'button';
+  modelTrigger.className = 'oc-sdk-trigger model-trigger';
+  modelTrigger.setAttribute('aria-haspopup', 'dialog');
+  modelTrigger.setAttribute('aria-controls', 'model-picker');
+  modelTrigger.setAttribute('aria-expanded', 'false');
+  const modelValue = document.createElement('span');
+  modelValue.className = 'oc-sdk-trigger-value';
+  modelTrigger.append(modelValue);
+  modelSlot.append(modelLabel, modelTrigger);
   const variantSlot = document.createElement('div');
   controls.append(modelSlot, variantSlot);
-
-  const customSlot = document.createElement('div');
-  customSlot.hidden = true;
 
   const actions = document.createElement('div');
   actions.className = 'card-actions';
@@ -96,57 +291,36 @@ function mountModelCard(parent: HTMLElement, initial: ModelCardProps) {
   const inheritSlot = document.createElement('span');
   actions.append(saveSlot, resetSlot, inheritSlot);
 
-  card.append(head, controls, customSlot, actions);
+  card.append(head, controls, actions);
   parent.append(card);
 
   let props = initial;
   let draftBase: string | null = splitModelRef(initial.savedModel).baseModel;
   let draftVariant: string = splitModelRef(initial.savedModel).variant;
-  let customText: string = initial.savedModel ?? '';
   let saving = false;
 
-  const computeCandidate = (): string | null => {
-    if (!props.catalogAvailable) {
-      const trimmed = customText.trim();
-      return trimmed.length === 0 ? null : trimmed;
-    }
-    return joinModelRef(draftBase, draftVariant);
-  };
+  const computeCandidate = (): string | null => joinModelRef(draftBase, draftVariant);
 
   const isDirty = (): boolean => computeCandidate() !== props.savedModel;
 
   const badge: BadgeHandle = mountBadge(badgeSlot, { label: 'Inherits session', tone: 'neutral' });
-  const modelSelect: SelectHandle = mountSelect(modelSlot, {
-    label: 'Model',
-    value: draftBase ?? INHERIT_OPTION_ID,
-    options: buildModelOptions(initial.catalogModels, draftBase),
-    searchable: true,
-    searchPlaceholder: 'Filter provider/model...',
-    onChange: (id) => {
-      draftBase = id === INHERIT_OPTION_ID ? null : id;
-      if (!draftBase) draftVariant = '';
-      syncUi();
-    },
+  const variantSelect = appendSelect(variantSlot, 'Effort / variant');
+  modelTrigger.addEventListener('click', () => {
+    picker.open({
+      trigger: modelTrigger,
+      title: props.title,
+      current: draftBase,
+      onSelect(id) {
+        const parts = splitModelRef(id === INHERIT_OPTION_ID ? null : id);
+        draftBase = parts.baseModel;
+        if (!draftBase || parts.variant) draftVariant = parts.variant;
+        syncUi();
+      },
+    });
   });
-  const variantSelect: SelectHandle = mountSelect(variantSlot, {
-    label: 'Effort / variant',
-    value: draftVariant,
-    options: buildVariantOptions(draftVariant),
-    disabled: !draftBase,
-    onChange: (id) => {
-      draftVariant = id;
-      syncUi();
-    },
-  });
-  const customField: TextFieldHandle = mountTextField(customSlot, {
-    label: 'Model (provider/model or provider/model#variant)',
-    value: customText,
-    placeholder: 'Leave blank to inherit session model',
-    mono: true,
-    onChange: (val) => {
-      customText = val;
-      syncUi();
-    },
+  variantSelect.addEventListener('change', () => {
+    draftVariant = variantSelect.value;
+    syncUi();
   });
   const saveBtn: ButtonHandle = mountButton(saveSlot, {
     label: 'Save',
@@ -173,7 +347,6 @@ function mountModelCard(parent: HTMLElement, initial: ModelCardProps) {
       const parts = splitModelRef(props.savedModel);
       draftBase = parts.baseModel;
       draftVariant = parts.variant;
-      customText = props.savedModel ?? '';
       syncUi();
     },
   });
@@ -208,48 +381,11 @@ function mountModelCard(parent: HTMLElement, initial: ModelCardProps) {
         : { label: 'Inherits session', tone: 'neutral' },
     );
 
-    const useSelect = props.catalogAvailable;
-    controls.hidden = !useSelect;
-    customSlot.hidden = useSelect;
-
-    if (useSelect) {
-      modelSelect.update({
-        label: 'Model',
-        value: draftBase ?? INHERIT_OPTION_ID,
-        options: buildModelOptions(props.catalogModels, draftBase),
-        searchable: true,
-        searchPlaceholder: 'Filter provider/model...',
-        disabled: saving,
-        onChange: (id) => {
-          draftBase = id === INHERIT_OPTION_ID ? null : id;
-          if (!draftBase) draftVariant = '';
-          syncUi();
-        },
-      });
-      variantSelect.update({
-        label: 'Effort / variant',
-        value: draftVariant,
-        options: buildVariantOptions(draftVariant),
-        disabled: saving || !draftBase,
-        onChange: (id) => {
-          draftVariant = id;
-          syncUi();
-        },
-      });
-    } else {
-      customField.update({
-        label: 'Model (provider/model or provider/model#variant)',
-        value: customText,
-        placeholder: 'Leave blank to inherit session model',
-        mono: true,
-        disabled: saving,
-        error: valid ? undefined : "Use 'provider/model' or 'provider/model#variant'.",
-        onChange: (val) => {
-          customText = val;
-          syncUi();
-        },
-      });
-    }
+    modelValue.textContent = draftBase ?? 'Inherit session model';
+    modelTrigger.setAttribute('aria-label', `Choose model for ${props.title}: ${modelValue.textContent}`);
+    modelTrigger.disabled = saving;
+    syncSelect(variantSelect, buildVariantOptions(draftVariant), draftVariant);
+    variantSelect.disabled = saving || !draftBase;
 
     saveBtn.update({
       label: saving ? 'Saving...' : 'Save',
@@ -279,7 +415,6 @@ function mountModelCard(parent: HTMLElement, initial: ModelCardProps) {
         const parts = splitModelRef(props.savedModel);
         draftBase = parts.baseModel;
         draftVariant = parts.variant;
-        customText = props.savedModel ?? '';
         syncUi();
       },
     });
@@ -312,15 +447,12 @@ function mountModelCard(parent: HTMLElement, initial: ModelCardProps) {
         const parts = splitModelRef(next.savedModel);
         draftBase = parts.baseModel;
         draftVariant = parts.variant;
-        customText = next.savedModel ?? '';
       }
       syncUi();
     },
     dispose() {
       badge.dispose();
-      modelSelect.dispose();
-      variantSelect.dispose();
-      customField.dispose();
+      picker.closeFor(modelTrigger);
       saveBtn.dispose();
       resetBtn.dispose();
       inheritBtn.dispose();
@@ -372,6 +504,7 @@ function mountApp() {
   }
 
   const host = connectHost({ requestTimeoutMs: 25_000 });
+  const modelPicker = mountModelPicker();
 
   const doctorToggleBtn = mountButton(doctorToggleSlot, {
     label: 'Doctor details',
@@ -555,9 +688,9 @@ function mountApp() {
     } else if (catalog.models.length > 0) {
       catalogStatusEl.textContent = `${catalog.models.length} models loaded from OpenCode${catalog.loading ? ' (refreshing...)' : ''}`;
     } else if (catalog.error) {
-      catalogStatusEl.textContent = `Catalog unavailable (${catalog.error}) - manual model entry active`;
+      catalogStatusEl.textContent = `Catalog unavailable (${catalog.error}). Enter a model ID in the picker.`;
     } else {
-      catalogStatusEl.textContent = 'Manual model entry active (no models returned by OpenCode)';
+      catalogStatusEl.textContent = 'No models returned by OpenCode. Enter a model ID in the picker.';
     }
     catalogRefreshBtn.update({
       label: catalog.loading ? 'Refreshing...' : 'Refresh models',
@@ -592,18 +725,16 @@ function mountApp() {
     }
 
     if (!toolkit) return;
-    const catalogAvailable = catalog.models.length > 0;
+    modelPicker.updateCatalog(catalog.models);
 
     const defaultProps: ModelCardProps = {
       target: 'default',
       title: 'Default session model',
       description: 'Written to `model` in machine.local.jsonc and rendered atomically to opencode.json.',
       savedModel: toolkit.default_model,
-      catalogModels: catalog.models,
-      catalogAvailable,
       onSave: saveModel,
     };
-    if (!defaultCard) defaultCard = mountModelCard(defaultCardSlot, defaultProps);
+    if (!defaultCard) defaultCard = mountModelCard(defaultCardSlot, defaultProps, modelPicker);
     else defaultCard.update(defaultProps);
 
     const activeIds = new Set(toolkit.agents.map((a) => a.id));
@@ -619,13 +750,11 @@ function mountApp() {
         title: `@${agent.id}`,
         description: agent.description,
         savedModel: agent.model,
-        catalogModels: catalog.models,
-        catalogAvailable,
         onSave: saveModel,
       };
       const existing = agentCards.get(agent.id);
       if (!existing) {
-        agentCards.set(agent.id, mountModelCard(agentsListEl, cardProps));
+        agentCards.set(agent.id, mountModelCard(agentsListEl, cardProps, modelPicker));
       } else {
         existing.update(cardProps);
       }
@@ -635,6 +764,7 @@ function mountApp() {
   let started = false;
   const unready = host.onReady((context) => {
     applyHostReady(context, document.documentElement);
+    modelPicker.updateKeyboard(context.device?.keyboard ?? 0);
     if (!started) {
       started = true;
       void loadState(false);
@@ -654,6 +784,7 @@ function mountApp() {
     defaultCard?.dispose();
     for (const handle of agentCards.values()) handle.dispose();
     agentCards.clear();
+    modelPicker.dispose();
     host.dispose();
   });
 }
