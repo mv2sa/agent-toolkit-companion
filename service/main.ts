@@ -1,0 +1,23 @@
+import { CompanionRunner } from './runner.ts';
+import { createCompanionServer } from './server.ts';
+
+const port = Number(process.env.OPENCHAMBER_SERVICE_PORT);
+const token = process.env.OPENCHAMBER_SERVICE_TOKEN ?? '';
+
+if (!Number.isInteger(port) || port < 1 || port > 65535 || !token) {
+  throw new Error('OpenChamber service configuration unavailable.');
+}
+
+const runner = new CompanionRunner();
+const server = createCompanionServer({ runner, token });
+
+const shutdown = () => {
+  runner.stop();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 2500).unref();
+};
+
+process.once('SIGTERM', shutdown);
+process.once('SIGINT', shutdown);
+
+server.listen(port, '127.0.0.1');

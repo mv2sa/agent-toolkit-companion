@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent Toolkit</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        background: transparent;
+        color: var(--oc-fg, inherit);
+        font-family: var(--oc-font, system-ui, -apple-system, sans-serif);
+        line-height: 1.45;
+      }
+      [hidden] { display: none !important; }
+      main {
+        max-inline-size: 56rem;
+        margin-inline: auto;
+        padding: 1rem 1rem 2.25rem;
+        display: grid;
+        gap: 1rem;
+      }
+      h1, h2, h3, p { margin: 0; }
+      .header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        padding-block-end: 0.5rem;
+        border-block-end: 1px solid color-mix(in srgb, var(--oc-fg, currentColor) 12%, transparent);
+      }
+      .header-title {
+        display: grid;
+        gap: 0.25rem;
+        min-inline-size: 0;
+      }
+      .header-title h1 {
+        font-size: 1.15rem;
+        font-weight: 650;
+      }
+      .header-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.45rem;
+      }
+      .header-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.45rem;
+      }
+      .section-heading {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 0.5rem;
+      }
+      .section-heading h2 {
+        font-size: 0.92rem;
+        font-weight: 650;
+        letter-spacing: 0.01em;
+      }
+      .muted {
+        color: var(--oc-muted, currentColor);
+        font-size: 0.85rem;
+      }
+      .mono {
+        font-family: var(--oc-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+        font-size: 0.82rem;
+      }
+      .card {
+        display: grid;
+        gap: 0.75rem;
+        padding: 0.9rem 1rem;
+        border-radius: var(--oc-radius, 0.55rem);
+        background: color-mix(in srgb, var(--oc-fg, currentColor) 4.5%, transparent);
+        border: 1px solid color-mix(in srgb, var(--oc-fg, currentColor) 10%, transparent);
+      }
+      .card[data-dirty="true"] {
+        border-color: color-mix(in srgb, var(--oc-accent, currentColor) 48%, transparent);
+      }
+      .card-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 0.5rem;
+      }
+      .card-title-group {
+        display: grid;
+        gap: 0.2rem;
+        min-inline-size: 0;
+        flex: 1 1 14rem;
+      }
+      .card-title {
+        font-size: 0.98rem;
+        font-weight: 650;
+        overflow-wrap: anywhere;
+      }
+      .card-desc {
+        color: var(--oc-muted, currentColor);
+        font-size: 0.84rem;
+        overflow-wrap: anywhere;
+      }
+      .controls-grid {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(8.5rem, 11rem);
+        gap: 0.65rem;
+        align-items: end;
+      }
+      .card-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.45rem;
+      }
+      .agents-list {
+        display: grid;
+        gap: 0.75rem;
+      }
+      .doctor-details {
+        display: grid;
+        gap: 0.45rem;
+        padding: 0.75rem 0.9rem;
+        border-radius: var(--oc-radius, 0.55rem);
+        background: color-mix(in srgb, var(--oc-fg, currentColor) 3.5%, transparent);
+        border: 1px solid color-mix(in srgb, var(--oc-fg, currentColor) 10%, transparent);
+        font-size: 0.85rem;
+      }
+      .doctor-details ul {
+        margin: 0.2rem 0 0;
+        padding-inline-start: 1.2rem;
+        display: grid;
+        gap: 0.25rem;
+      }
+      .footer {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.6rem;
+        padding-block-start: 0.4rem;
+        border-block-start: 1px solid color-mix(in srgb, var(--oc-fg, currentColor) 10%, transparent);
+      }
+      @media (max-width: 600px) {
+        main { padding: 0.75rem 0.75rem 2rem; }
+        .controls-grid { grid-template-columns: minmax(0, 1fr); }
+      }
+      @media (pointer: coarse) {
+        .card-actions button { min-block-size: 44px; }
+      }
+    </style>
+  </head>
+  <body>
+    <main id="app">
+      <header class="header">
+        <div class="header-title">
+          <h1>Agent Toolkit</h1>
+          <div class="header-meta">
+            <span id="release-badge"></span>
+            <span id="doctor-badge"></span>
+          </div>
+        </div>
+        <div class="header-actions">
+          <span id="doctor-toggle-slot"></span>
+          <span id="refresh-slot"></span>
+        </div>
+      </header>
+
+      <div id="banner-slot" hidden></div>
+
+      <section id="doctor-panel" class="doctor-details" hidden aria-label="Toolkit doctor details">
+        <div id="doctor-skills" class="muted"></div>
+        <div id="doctor-issues-wrap" hidden>
+          <strong>Issues</strong>
+          <ul id="doctor-issues"></ul>
+        </div>
+        <div id="doctor-warnings-wrap" hidden>
+          <strong>Warnings</strong>
+          <ul id="doctor-warnings"></ul>
+        </div>
+      </section>
+
+      <section id="default-section" aria-label="Default model">
+        <div class="section-heading">
+          <h2>Default Model</h2>
+          <span class="muted">Used when a session has no explicit model override</span>
+        </div>
+        <div id="default-card-slot"></div>
+      </section>
+
+      <section id="agents-section" aria-label="Specialist agent models">
+        <div class="section-heading">
+          <h2>Specialist Agents</h2>
+          <span class="muted">Leave as Inherit to follow your active chat model</span>
+        </div>
+        <div id="agents-list" class="agents-list"></div>
+      </section>
+
+      <footer class="footer">
+        <span id="catalog-status" class="muted">Loading model catalog...</span>
+        <span id="catalog-refresh-slot"></span>
+      </footer>
+    </main>
+    <script src="main.js"></script>
+  </body>
+</html>
