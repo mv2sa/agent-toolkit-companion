@@ -114,7 +114,7 @@ function mountModelPicker() {
       items: matches.map(({ id, label, hint }) => ({
         id, title: label, subtitle: hint, meta: id === selected ? 'Current' : undefined,
       })),
-      selectedId: selected,
+      selectedId: matches.some(({ id }) => id === selected) ? selected : null,
     });
   }
 
