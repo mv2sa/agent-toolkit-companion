@@ -1,6 +1,6 @@
 {
   "name": "agent-toolkit-companion",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "description": "OpenChamber companion page extension for mv2sa/agent-toolkit: manage default and specialist agent models and inspect toolkit doctor health on desktop and mobile.",
@@ -12,7 +12,7 @@
     "check": "bun run typecheck && bun run build && node --check page/main.js && node --check service/main.js && bun run test && bun run check:sdk"
   },
   "devDependencies": {
-    "@openchamber/sdk": "2.8.0",
+    "@openchamber/sdk": "2.10.2",
     "@types/bun": "1.3.10",
     "typescript": "5.8.3"
   },

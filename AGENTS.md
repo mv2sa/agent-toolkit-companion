@@ -10,7 +10,7 @@ This repository is the OpenChamber desktop and mobile web companion UI for [`mv2
 
 ## OpenChamber Extension Rules
 
-- Supported host contract: `@openchamber/sdk` `2.8.0`, `openchamber.apiVersion: 1`, `openchamber >= 2.8.0`.
+- Supported host contract: `@openchamber/sdk` `2.10.2`, `openchamber.apiVersion: 1`, `openchamber >= 2.8.0` (`pageDirtyGuard` feature-gated on `>= 2.10.2`).
 - Keep desktop and mobile web parity (`page.mobile: true`, coarse-pointer touch targets, responsive single-column controls on narrow viewports).
 - Use `@openchamber/sdk/ui` and `applyHostReady`; no external scripts, styles, fonts, or heavy frontend frameworks.
 - Commit built `page/main.js` and `service/main.js` artifacts with every change because OpenChamber does not build cloned Git repositories.
