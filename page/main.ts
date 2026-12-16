@@ -495,7 +495,6 @@ function mountApp() {
   let showDoctorDetails = false;
   let busy = false;
   let disposed = false;
-  let supportsPageDirtyGuard = false;
   let dirtySummary: PageDirtySummary = { dirty: false };
 
   let defaultCard: ReturnType<typeof mountModelCard> | null = null;
@@ -788,7 +787,6 @@ function mountApp() {
   let started = false;
   const unready = host.onReady((context) => {
     applyHostReady(context, document.documentElement);
-    supportsPageDirtyGuard = context.features?.pageDirtyGuard === true;
     modelPicker.updateKeyboard(context.device?.keyboard ?? 0);
     if (!started) {
       started = true;
@@ -796,19 +794,13 @@ function mountApp() {
     }
   });
 
-  const onBeforeUnload = (event: BeforeUnloadEvent) => {
-    if (supportsPageDirtyGuard || !dirtySummary.dirty) return;
-    event.preventDefault();
-    event.returnValue = '';
-  };
-  window.addEventListener('beforeunload', onBeforeUnload);
-
+  // Guest iframes run with sandbox="allow-scripts" (no allow-modals), so unsaved
+  // leave protection is host-owned via host.reportPageDirty on OpenChamber >= 2.10.2.
   window.addEventListener('pagehide', (event) => {
     if (event.persisted) return;
     disposed = true;
     dirtySummary = { dirty: false };
     host.reportPageDirty({ dirty: false });
-    window.removeEventListener('beforeunload', onBeforeUnload);
     unready();
     releaseBadge.dispose();
     doctorBadge.dispose();
