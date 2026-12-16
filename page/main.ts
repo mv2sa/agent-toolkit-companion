@@ -18,8 +18,10 @@ import {
   isValidModelRef,
   joinModelRef,
   splitModelRef,
+  summarizePageDirty,
   type CatalogSnapshot,
   type CompanionStateResponse,
+  type PageDirtySummary,
   type ToolkitDoctorState,
   type ToolkitModelsState,
   type UpdateModelResponse,
@@ -31,6 +33,7 @@ interface ModelCardProps {
   description: string;
   savedModel: string | null;
   onSave: (target: string, nextModel: string | null) => Promise<void>;
+  onDirtyChange: () => void;
 }
 
 function buildModelOptions(catalogModels: readonly string[], currentBase: string | null): SelectOption[] {
@@ -434,11 +437,14 @@ function mountModelCard(parent: HTMLElement, initial: ModelCardProps, picker: Re
         });
       },
     });
+    props.onDirtyChange();
   }
 
   syncUi();
 
   return {
+    isDirty,
+    title: () => props.title,
     update(next: ModelCardProps, resetDraftIfClean = true) {
       const wasDirty = isDirty();
       const savedChanged = next.savedModel !== props.savedModel;
@@ -489,6 +495,7 @@ function mountApp() {
   let showDoctorDetails = false;
   let busy = false;
   let disposed = false;
+  let dirtySummary: PageDirtySummary = { dirty: false };
 
   let defaultCard: ReturnType<typeof mountModelCard> | null = null;
   const agentCards = new Map<string, ReturnType<typeof mountModelCard>>();
@@ -505,6 +512,19 @@ function mountApp() {
 
   const host = connectHost({ requestTimeoutMs: 25_000 });
   const modelPicker = mountModelPicker();
+
+  function syncPageDirty() {
+    if (disposed) return;
+    const dirtyTargets: string[] = [];
+    if (defaultCard?.isDirty()) dirtyTargets.push(defaultCard.title());
+    for (const handle of agentCards.values()) {
+      if (handle.isDirty()) dirtyTargets.push(handle.title());
+    }
+    const next = summarizePageDirty(dirtyTargets);
+    if (next.dirty === dirtySummary.dirty && next.reason === dirtySummary.reason) return;
+    dirtySummary = next;
+    host.reportPageDirty(next);
+  }
 
   const doctorToggleBtn = mountButton(doctorToggleSlot, {
     label: 'Doctor details',
@@ -733,6 +753,7 @@ function mountApp() {
       description: 'Written to `model` in machine.local.jsonc and rendered atomically to opencode.json.',
       savedModel: toolkit.default_model,
       onSave: saveModel,
+      onDirtyChange: syncPageDirty,
     };
     if (!defaultCard) defaultCard = mountModelCard(defaultCardSlot, defaultProps, modelPicker);
     else defaultCard.update(defaultProps);
@@ -751,6 +772,7 @@ function mountApp() {
         description: agent.description,
         savedModel: agent.model,
         onSave: saveModel,
+        onDirtyChange: syncPageDirty,
       };
       const existing = agentCards.get(agent.id);
       if (!existing) {
@@ -759,6 +781,7 @@ function mountApp() {
         existing.update(cardProps);
       }
     }
+    syncPageDirty();
   }
 
   let started = false;
@@ -771,9 +794,13 @@ function mountApp() {
     }
   });
 
+  // Guest iframes run with sandbox="allow-scripts" (no allow-modals), so unsaved
+  // leave protection is host-owned via host.reportPageDirty on OpenChamber >= 2.10.2.
   window.addEventListener('pagehide', (event) => {
     if (event.persisted) return;
     disposed = true;
+    dirtySummary = { dirty: false };
+    host.reportPageDirty({ dirty: false });
     unready();
     releaseBadge.dispose();
     doctorBadge.dispose();

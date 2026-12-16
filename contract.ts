@@ -4,6 +4,44 @@ export const COMMON_VARIANTS = ['', 'low', 'medium', 'high', 'xhigh', 'max'] as 
 
 export const INHERIT_OPTION_ID = '__inherit__';
 
+export const PAGE_DIRTY_REASON_MAX = 200;
+
+export interface PageDirtySummary {
+  dirty: boolean;
+  reason?: string;
+}
+
+export function summarizePageDirty(dirtyTargets: readonly string[]): PageDirtySummary {
+  const labels = dirtyTargets
+    .map((label) => label.replace(/\s+/g, ' ').trim())
+    .filter((label) => label.length > 0);
+  if (labels.length === 0) return { dirty: false };
+  if (labels.length === 1) {
+    const prefix = 'Unsaved model change for ';
+    const suffix = '.';
+    const maxLabel = PAGE_DIRTY_REASON_MAX - prefix.length - suffix.length;
+    const target = labels[0].length > maxLabel ? `${labels[0].slice(0, maxLabel - 1).trimEnd()}…` : labels[0];
+    return { dirty: true, reason: `${prefix}${target}${suffix}` };
+  }
+  const heading = `${labels.length} unsaved model changes`;
+  const shown: string[] = [];
+  for (let index = 0; index < labels.length; index += 1) {
+    const remaining = labels.length - (index + 1);
+    const candidateNames = [...shown, labels[index]].join(', ');
+    const tail = remaining > 0 ? `, +${remaining} more` : '';
+    const candidate = `${heading} (${candidateNames}${tail}).`;
+    if (candidate.length <= PAGE_DIRTY_REASON_MAX) {
+      shown.push(labels[index]);
+    } else {
+      break;
+    }
+  }
+  if (shown.length === 0) return { dirty: true, reason: `${heading}.` };
+  const hidden = labels.length - shown.length;
+  const tail = hidden > 0 ? `, +${hidden} more` : '';
+  return { dirty: true, reason: `${heading} (${shown.join(', ')}${tail}).` };
+}
+
 const TARGET_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const MODEL_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/[A-Za-z0-9.~_:@/+-]{1,160}(?:#[A-Za-z0-9._-]{1,64})?$/;
 const BASE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/[A-Za-z0-9.~_:@/+-]{1,160}$/;

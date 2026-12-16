@@ -2,12 +2,14 @@ import { describe, expect, test } from 'bun:test';
 import http from 'node:http';
 import {
   INHERIT_OPTION_ID,
+  PAGE_DIRTY_REASON_MAX,
   isValidModelRef,
   isValidTarget,
   joinModelRef,
   parseToolkitDoctorState,
   parseToolkitModelsState,
   splitModelRef,
+  summarizePageDirty,
 } from '../contract.ts';
 import {
   CompanionRunner,
@@ -90,6 +92,35 @@ describe('contract helpers', () => {
   test('rejects unsupported toolkit schema versions', () => {
     expect(() => parseToolkitModelsState({ schema_version: 99, agents: [] })).toThrow('schema_version');
     expect(() => parseToolkitDoctorState({ nope: true })).toThrow('doctor');
+  });
+
+  test('summarizes dirty model cards within the host reason limit', () => {
+    expect(summarizePageDirty([])).toEqual({ dirty: false });
+    expect(summarizePageDirty(['  ', '\t'])).toEqual({ dirty: false });
+    expect(summarizePageDirty(['Default session model'])).toEqual({
+      dirty: true,
+      reason: 'Unsaved model change for Default session model.',
+    });
+    expect(summarizePageDirty(['@reviewer'])).toEqual({
+      dirty: true,
+      reason: 'Unsaved model change for @reviewer.',
+    });
+    expect(summarizePageDirty(['Default session model', '@reviewer'])).toEqual({
+      dirty: true,
+      reason: '2 unsaved model changes (Default session model, @reviewer).',
+    });
+
+    const many = Array.from({ length: 20 }, (_, i) => `@agent-${String(i + 1).padStart(2, '0')}-specialist`);
+    const summary = summarizePageDirty(many);
+    expect(summary.dirty).toBe(true);
+    expect(summary.reason).toBeDefined();
+    expect(summary.reason!.length).toBeLessThanOrEqual(PAGE_DIRTY_REASON_MAX);
+    expect(summary.reason).toContain('20 unsaved model changes');
+    expect(summary.reason).toContain('more).');
+
+    const hugeSingle = summarizePageDirty(['@' + 'a'.repeat(300)]);
+    expect(hugeSingle.dirty).toBe(true);
+    expect(hugeSingle.reason!.length).toBeLessThanOrEqual(PAGE_DIRTY_REASON_MAX);
   });
 });
 
