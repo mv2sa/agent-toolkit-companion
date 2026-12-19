@@ -1,3 +1,4 @@
+import { createServiceHost, OPENCHAMBER_HOST_CALLBACK_URL_ENV } from '@openchamber/sdk';
 import { CompanionRunner } from './runner.ts';
 import { createCompanionServer } from './server.ts';
 
@@ -8,7 +9,11 @@ if (!Number.isInteger(port) || port < 1 || port > 65535 || !token) {
   throw new Error('OpenChamber service configuration unavailable.');
 }
 
-const runner = new CompanionRunner();
+const serviceHost = process.env[OPENCHAMBER_HOST_CALLBACK_URL_ENV]
+  ? createServiceHost({ env: process.env })
+  : undefined;
+
+const runner = new CompanionRunner({ serviceHost });
 const server = createCompanionServer({ runner, token });
 
 const shutdown = () => {

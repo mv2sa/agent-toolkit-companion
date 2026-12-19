@@ -2,13 +2,19 @@
 
 OpenChamber companion extension for [`mv2sa/agent-toolkit`](https://github.com/mv2sa/agent-toolkit).
 
-Because `mv2sa/agent-toolkit` installs immutable, read-only agent markdown symlinks (`agents/*.md`), editing an agent's model directly in OpenChamber's built-in markdown editor fails with a write error. This companion page gives you a clean desktop and mobile web UI to configure your default model and per-agent specialist models through `toolkit model` (`~/.config/agent-toolkit/machine.local.jsonc` + atomic `0600` `opencode.json`), while also surfacing live `toolkit doctor` status and release metadata.
+Because `mv2sa/agent-toolkit` installs immutable, read-only agent markdown symlinks (`agents/*.md`), editing an agent's model directly in OpenChamber's built-in markdown editor fails with a write error. This companion extension gives you a clean desktop and mobile web UI to configure your default model and per-agent specialist models through `toolkit model` (`~/.config/agent-toolkit/machine.local.jsonc` + atomic `0600` `opencode.json`), while also surfacing live `toolkit doctor` status and release metadata in both the full-screen page and OpenChamber's Work Status panel.
+
+## Highlights
+
+- **Native OpenChamber model picker (OpenChamber 2.11+):** When the host advertises `features.modelPicker`, clicking any card's Model control opens OpenChamber's native model picker (`host.pickModel`) and preserves the current effort/variant. Each card also includes a 1-tap **Inherit** button whenever an override is staged or saved, plus a **Custom ID** fallback dialog for manual `provider/model[#variant]` entry. On older hosts, the searchable fallback dialog opens automatically.
+- **Zero-iframe Work Status health section:** Contributes a native `statusSection.source` (`GET /status` and `POST /status` `recheck`) showing doctor health, active release ID, active model override count, sanitized issue/warning notes, a **Recheck** header button, and a concise collapsed summary.
+- **Setup diagnostics:** Reports a missing `toolkit` binary (`ENOENT`) to OpenChamber via `serviceHost.needsConfiguration` and clears the notice automatically once `toolkit` is available.
 
 ## Prerequisites
 
 1. Install [`mv2sa/agent-toolkit`](https://github.com/mv2sa/agent-toolkit) (with `toolkit model`, `schema_version: 1`).
 2. Expose `toolkit` on `PATH` (for example: `ln -sf /path/to/agent-toolkit/bin/toolkit ~/.local/bin/toolkit`).
-3. OpenChamber `>= 2.8.0` with OpenCode V2.
+3. OpenChamber `>= 2.8.0` with OpenCode V2 (`>= 2.10.2` for unsaved-changes leave protection, `>= 2.11.0` for the native model picker and Work Status health section).
 
 ## Install in OpenChamber
 
@@ -26,7 +32,7 @@ This extension delegates all configuration writes and validation to [`mv2sa/agen
 - `toolkit model set <target> <provider/model[#variant]>`: atomically updates `machine.local.jsonc` (`0600`) and renders `opencode.json` (`0600`).
 - `toolkit model clear <target>`: clears an override so the target inherits the active OpenCode session model.
 - `toolkit doctor --skip-cli`: reads release integrity, config permissions, V2 policy validation, and global skill status.
-- `opencode models --standalone`: populates the searchable provider/model picker (cached for 5 minutes; falls back cleanly to manual model entry if unavailable).
+- `opencode models --standalone`: populates the fallback searchable model picker (loaded on demand when opening **Custom ID** or clicking **Refresh catalog** on hosts with the native model picker, or automatically on older hosts; cached for 5 minutes).
 
 ## Permissions & Security
 

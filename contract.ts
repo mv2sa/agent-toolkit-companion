@@ -1,3 +1,5 @@
+import type { GuestModelRef, GuestStatusRow, GuestStatusView } from '@openchamber/sdk';
+
 export const EXPECTED_MODEL_SCHEMA_VERSION = 1;
 
 export const COMMON_VARIANTS = ['', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
@@ -5,6 +7,35 @@ export const COMMON_VARIANTS = ['', 'low', 'medium', 'high', 'xhigh', 'max'] as 
 export const INHERIT_OPTION_ID = '__inherit__';
 
 export const PAGE_DIRTY_REASON_MAX = 200;
+
+export const STATUS_SUMMARY_MAX = 60;
+export const STATUS_RECHECK_CONTROL_ID = 'recheck';
+const STATUS_VALUE_MAX = 80;
+const STATUS_NOTE_MAX = 300;
+const STATUS_ISSUES_DISPLAY_MAX = 4;
+const STATUS_WARNINGS_DISPLAY_MAX = 3;
+const HOST_MODEL_PROVIDER_ID_MAX = 128;
+const HOST_MODEL_ID_MAX = 256;
+
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][AB012]/g;
+const RELEASE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SECRET_PATTERN_RE = new RegExp(
+  [
+    String.raw`\bbearer\s+\S+`,
+    String.raw`\bbasic\s+[A-Za-z0-9+/=]{8,}`,
+    String.raw`["'\x60]?\b(?:api[_-]?key|apikey|access[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|secret|token|password|passwd|pwd|authorization|auth[_-]?header|credential|cookie|x-api-key|session[_-]?id)\b["'\x60]?\s*[:=]\s*["'\x60]?[^\s,"'\x60}\]]+`,
+    String.raw`\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,})\b`,
+    String.raw`-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----`,
+    String.raw`[a-z][a-z0-9+.-]*:\/\/[^/\s@]+:[^/\s@]+@`,
+  ].join('|'),
+  'i',
+);
+const FILE_URL_RE = /\bfile:\/\/[^\s'"`)\]}]+/gi;
+const UNC_PATH_RE = /(^|[\s'"`(\[{:=])\\\\[^\s'"`)\]}]+/g;
+const WINDOWS_PATH_RE = /(^|[\s'"`(\[{:=])[A-Za-z]:[\\/][^\s'"`)\]}]+/g;
+const UNIX_PATH_RE = /(^|[\s'"`(\[{:=])(?:~\/[A-Za-z0-9._~+-]+(?:\/[A-Za-z0-9._~+-]+)*|\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._~+-]+)+\/?)/g;
+const AMBIGUOUS_PATH_RE =
+  /(?:\bfile:|(?:^|[\s'"`(\[{:=\\/])\.\.(?:[\\/]|$)|\\|[A-Za-z]:[\\/]|(?:^|[\s'"`(\[{:=])(?:~\/|\/[A-Za-z0-9._-]+))/i;
 
 export interface PageDirtySummary {
   dirty: boolean;
@@ -198,5 +229,273 @@ export function parseToolkitDoctorState(raw: unknown): ToolkitDoctorState {
       effective_skills: stringList(infoRaw.effective_skills),
       discovered_agents: stringList(infoRaw.discovered_agents),
     },
+  };
+}
+
+export function toHostModelRef(modelRef: string | null): GuestModelRef | null {
+  const { baseModel } = splitModelRef(modelRef);
+  if (!baseModel) return null;
+  const slash = baseModel.indexOf('/');
+  if (slash <= 0 || slash >= baseModel.length - 1) return null;
+  const providerID = baseModel.slice(0, slash);
+  const modelID = baseModel.slice(slash + 1);
+  if (providerID.length > HOST_MODEL_PROVIDER_ID_MAX || modelID.length > HOST_MODEL_ID_MAX) {
+    return null;
+  }
+  return { providerID, modelID };
+}
+
+export function formatHostModelRef(ref: GuestModelRef | null | undefined): string | null {
+  if (!ref || typeof ref.providerID !== 'string' || typeof ref.modelID !== 'string') return null;
+  const providerID = ref.providerID.trim();
+  const modelID = ref.modelID.trim();
+  if (!providerID || !modelID) return null;
+  const candidate = `${providerID}/${modelID}`;
+  return isValidBaseModel(candidate) ? candidate : null;
+}
+
+function clampText(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  if (maxLen <= 1) return text.slice(0, maxLen);
+  return `${text.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function basenameOf(rawPath: string): string {
+  const withoutQuery = rawPath.split(/[?#]/, 1)[0] ?? rawPath;
+  const trimmed = withoutQuery.replace(/[\\/]+$/, '');
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  const base = parts[parts.length - 1] ?? '';
+  if (!base || base === '~' || base === '.' || base === '..') return 'path';
+  return base;
+}
+
+export function containsSensitiveText(raw: string): boolean {
+  const stripped = raw.replace(ANSI_ESCAPE_RE, '');
+  return SECRET_PATTERN_RE.test(stripped);
+}
+
+export function sanitizeReleaseId(raw: string | null | undefined, maxLen = STATUS_VALUE_MAX): string | null {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.replace(ANSI_ESCAPE_RE, '').trim();
+  if (!clean || clean.includes('..') || !RELEASE_ID_RE.test(clean) || containsSensitiveText(clean)) {
+    return null;
+  }
+  return clampText(clean, maxLen);
+}
+
+export function sanitizeStatusText(raw: string, maxLen = STATUS_NOTE_MAX): string {
+  const stripped = raw.replace(ANSI_ESCAPE_RE, '').replace(/\s+/g, ' ').trim();
+  if (!stripped) return 'Toolkit status notice.';
+  if (containsSensitiveText(stripped)) {
+    return clampText('Sensitive detail redacted; run toolkit doctor locally.', maxLen);
+  }
+  const withoutFileUrls = stripped.replace(FILE_URL_RE, (match) => basenameOf(match.slice('file://'.length)));
+  const withoutUnc = withoutFileUrls.replace(UNC_PATH_RE, (match, prefix: string) => {
+    const pathPart = match.slice(prefix.length);
+    return `${prefix}${basenameOf(pathPart)}`;
+  });
+  const withoutWin = withoutUnc.replace(WINDOWS_PATH_RE, (match, prefix: string) => {
+    const pathPart = match.slice(prefix.length);
+    return `${prefix}${basenameOf(pathPart)}`;
+  });
+  const withoutUnix = withoutWin.replace(UNIX_PATH_RE, (match, prefix: string) => {
+    const pathPart = match.slice(prefix.length);
+    return `${prefix}${basenameOf(pathPart)}`;
+  });
+  const clean = withoutUnix.replace(/\s+/g, ' ').trim();
+  if (!clean) return 'Toolkit status notice.';
+  if (AMBIGUOUS_PATH_RE.test(clean)) {
+    return clampText('Toolkit diagnostic detail omitted; run toolkit doctor locally.', maxLen);
+  }
+  return clampText(clean, maxLen);
+}
+
+export function countActiveModelOverrides(toolkit: ToolkitModelsState): {
+  total: number;
+  defaultOverride: boolean;
+  specialistOverrides: number;
+  specialistTotal: number;
+} {
+  const defaultOverride = toolkit.default_model !== null;
+  const specialistOverrides = toolkit.agents.filter((agent) => agent.model !== null).length;
+  return {
+    total: (defaultOverride ? 1 : 0) + specialistOverrides,
+    defaultOverride,
+    specialistOverrides,
+    specialistTotal: toolkit.agents.length,
+  };
+}
+
+export function buildStatusSummary(input: {
+  releaseId?: string | null;
+  doctor?: ToolkitDoctorState;
+  error?: { message: string; enoent?: boolean };
+}): string {
+  if (input.error) {
+    return clampText(input.error.enoent ? 'Toolkit CLI not found' : 'Toolkit unavailable', STATUS_SUMMARY_MAX);
+  }
+  const doctor = input.doctor;
+  if (!doctor) return 'Toolkit status unknown';
+  if (!doctor.ok) {
+    const count = doctor.issues.length;
+    return clampText(
+      count > 0 ? `${count} doctor issue${count === 1 ? '' : 's'}` : 'Doctor unhealthy',
+      STATUS_SUMMARY_MAX,
+    );
+  }
+  if (doctor.warnings.length > 0) {
+    const count = doctor.warnings.length;
+    return clampText(`${count} doctor warning${count === 1 ? '' : 's'}`, STATUS_SUMMARY_MAX);
+  }
+  const release = sanitizeReleaseId(input.releaseId, STATUS_SUMMARY_MAX);
+  if (!release) return 'Healthy';
+  const suffix = ' · Healthy';
+  if (release.length + suffix.length <= STATUS_SUMMARY_MAX) {
+    return `${release}${suffix}`;
+  }
+  return `${clampText(release, STATUS_SUMMARY_MAX - suffix.length)}${suffix}`;
+}
+
+export function buildStatusView(input: {
+  toolkit?: ToolkitModelsState;
+  doctor?: ToolkitDoctorState;
+  error?: { message: string; enoent?: boolean };
+}): GuestStatusView {
+  const controls: GuestStatusView['controls'] = [
+    { kind: 'button', id: STATUS_RECHECK_CONTROL_ID, label: 'Recheck' },
+  ];
+
+  if (input.error || !input.toolkit || !input.doctor) {
+    const enoent = Boolean(input.error?.enoent);
+    const noteText = enoent
+      ? "Could not find 'toolkit' on PATH. Install mv2sa/agent-toolkit and expose bin/toolkit on PATH."
+      : sanitizeStatusText(input.error?.message ?? 'Toolkit companion service is unavailable.', STATUS_NOTE_MAX);
+    return {
+      rows: [
+        {
+          kind: 'line',
+          id: 'health',
+          label: 'Doctor',
+          dot: 'error',
+          badge: { label: enoent ? 'Not found' : 'Unavailable', tone: 'error' },
+        },
+        {
+          kind: 'note',
+          id: 'status-error',
+          text: noteText,
+          tone: 'error',
+        },
+      ],
+      controls,
+      summary: buildStatusSummary({ error: input.error ?? { message: noteText } }),
+    };
+  }
+
+  const { toolkit, doctor } = input;
+  const rawRelease = toolkit.release_id ?? doctor.info.release_id ?? null;
+  const releaseValue = sanitizeReleaseId(rawRelease, STATUS_VALUE_MAX);
+  const overrides = countActiveModelOverrides(toolkit);
+
+  let healthRow: GuestStatusRow;
+  if (!doctor.ok) {
+    const count = doctor.issues.length;
+    healthRow = {
+      kind: 'line',
+      id: 'health',
+      label: 'Doctor',
+      dot: 'error',
+      badge: {
+        label: count > 0 ? `${count} issue${count === 1 ? '' : 's'}` : 'Unhealthy',
+        tone: 'error',
+      },
+    };
+  } else if (doctor.warnings.length > 0) {
+    const count = doctor.warnings.length;
+    healthRow = {
+      kind: 'line',
+      id: 'health',
+      label: 'Doctor',
+      dot: 'warning',
+      badge: {
+        label: `${count} warning${count === 1 ? '' : 's'}`,
+        tone: 'warning',
+      },
+    };
+  } else {
+    healthRow = {
+      kind: 'line',
+      id: 'health',
+      label: 'Doctor',
+      dot: 'success',
+      badge: { label: 'Healthy', tone: 'success' },
+    };
+  }
+
+  let overrideTooltip: string;
+  if (overrides.total === 0) {
+    overrideTooltip = 'All targets inherit the active session model';
+  } else if (overrides.defaultOverride && overrides.specialistOverrides === 0) {
+    overrideTooltip = 'Default session model';
+  } else if (!overrides.defaultOverride) {
+    overrideTooltip = `${overrides.specialistOverrides} of ${overrides.specialistTotal} specialist${overrides.specialistTotal === 1 ? '' : 's'}`;
+  } else {
+    overrideTooltip = `Default model and ${overrides.specialistOverrides} of ${overrides.specialistTotal} specialist${overrides.specialistTotal === 1 ? '' : 's'}`;
+  }
+
+  const rows: GuestStatusRow[] = [
+    healthRow,
+    {
+      kind: 'line',
+      id: 'release',
+      label: 'Release',
+      value: releaseValue ?? 'Not installed',
+      ...(releaseValue ? {} : { valueTone: 'muted' as const }),
+    },
+    {
+      kind: 'line',
+      id: 'overrides',
+      label: 'Model overrides',
+      value: `${overrides.total} active`,
+      valueTone: overrides.total > 0 ? 'info' : 'muted',
+      tooltip: clampText(overrideTooltip, 200),
+    },
+  ];
+
+  const displayedIssues = doctor.issues.slice(0, STATUS_ISSUES_DISPLAY_MAX);
+  for (let index = 0; index < displayedIssues.length; index += 1) {
+    rows.push({
+      kind: 'note',
+      id: `issue-${index + 1}`,
+      text: sanitizeStatusText(displayedIssues[index], STATUS_NOTE_MAX),
+      tone: 'error',
+    });
+  }
+
+  const displayedWarnings = doctor.warnings.slice(0, STATUS_WARNINGS_DISPLAY_MAX);
+  for (let index = 0; index < displayedWarnings.length; index += 1) {
+    rows.push({
+      kind: 'note',
+      id: `warning-${index + 1}`,
+      text: sanitizeStatusText(displayedWarnings[index], STATUS_NOTE_MAX),
+      tone: 'warning',
+    });
+  }
+
+  const hiddenCount =
+    (doctor.issues.length - displayedIssues.length) +
+    (doctor.warnings.length - displayedWarnings.length);
+  if (hiddenCount > 0) {
+    rows.push({
+      kind: 'note',
+      id: 'more-notes',
+      text: `+${hiddenCount} more item${hiddenCount === 1 ? '' : 's'}; open Agent Toolkit for full doctor details.`,
+      tone: 'muted',
+    });
+  }
+
+  return {
+    rows,
+    controls,
+    summary: buildStatusSummary({ releaseId: rawRelease, doctor }),
   };
 }
