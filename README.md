@@ -8,7 +8,8 @@ Because `mv2sa/agent-toolkit` installs immutable, read-only agent markdown symli
 
 - **Native OpenChamber model picker (OpenChamber 2.11+):** When the host advertises `features.modelPicker`, clicking any card's Model control opens OpenChamber's native model picker (`host.pickModel`) and preserves the current effort/variant. Each card also includes a 1-tap **Inherit** button whenever an override is staged or saved, plus a **Custom ID** fallback dialog for manual `provider/model[#variant]` entry. On older hosts, the searchable fallback dialog opens automatically.
 - **Zero-iframe Work Status health section:** Contributes a native `statusSection.source` (`GET /status` and `POST /status` `recheck`) showing doctor health, active release ID, active model override count, sanitized issue/warning notes, a **Recheck** header button, and a concise collapsed summary.
-- **Setup diagnostics:** Reports a missing `toolkit` binary (`ENOENT`) to OpenChamber via `serviceHost.needsConfiguration` and clears the notice automatically once `toolkit` is available.
+- **Setup diagnostics:** Reports a missing `toolkit` binary (`ENOENT`) or invalid `toolkit-path` setting to OpenChamber via `serviceHost.needsConfiguration` and clears the notice automatically once `toolkit` is available.
+- **Native extension settings and daily doctor alerts (OpenChamber 2.11.1+):** Exposes **Toolkit executable path** (`toolkit-path`) and **Daily doctor alerts** (`doctor-alerts`, default off) natively on the extension's Settings card via `contributes.settings`, plus a daily `doctor-check` schedule (`0 14 * * *`) that sends deduplicated `toolkit-doctor` notifications when drift is detected.
 
 ## Screenshots
 

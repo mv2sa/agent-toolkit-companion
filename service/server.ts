@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { isValidModelRef, isValidTarget, STATUS_RECHECK_CONTROL_ID } from '../contract.ts';
+import { readServiceScheduleRequest, SERVICE_SCHEDULE_PATH } from '@openchamber/sdk';
+import {
+  isValidModelRef,
+  isValidTarget,
+  SCHEDULE_DOCTOR_CHECK_ID,
+  STATUS_RECHECK_CONTROL_ID,
+} from '../contract.ts';
 import type { CompanionRunner } from './runner.ts';
 
 const MAX_BODY_BYTES = 8 * 1024;
@@ -26,7 +32,7 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
 class PayloadTooLargeError extends Error {}
 class InvalidJsonError extends Error {}
 
-function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+function readTextBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const contentLength = Number(req.headers['content-length']);
     if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
@@ -54,20 +60,23 @@ function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown
         reject(new PayloadTooLargeError('Request body too large.'));
         return;
       }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      } catch {
-        reject(new InvalidJsonError('Request body must be valid JSON.'));
-        return;
-      }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        reject(new InvalidJsonError('Request body must be a JSON object.'));
-        return;
-      }
-      resolve(parsed as Record<string, unknown>);
+      resolve(Buffer.concat(chunks).toString('utf8'));
     });
   });
+}
+
+async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  const raw = await readTextBody(req);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new InvalidJsonError('Request body must be valid JSON.');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new InvalidJsonError('Request body must be a JSON object.');
+  }
+  return parsed as Record<string, unknown>;
 }
 
 export function createCompanionServer(options: {
@@ -159,12 +168,33 @@ export function createCompanionServer(options: {
         return;
       }
 
+      if (req.method === 'POST' && url.pathname === SERVICE_SCHEDULE_PATH) {
+        const rawBody = await readTextBody(req);
+        const scheduleReq = readServiceScheduleRequest(rawBody);
+        if (!scheduleReq) {
+          sendJson(res, 400, { error: 'invalid schedule request' });
+          return;
+        }
+        if (scheduleReq.id !== SCHEDULE_DOCTOR_CHECK_ID) {
+          sendJson(res, 400, { error: 'unknown schedule id' });
+          return;
+        }
+        const result = await runner.runScheduledDoctorCheck();
+        if (!result.ok && result.status === 'dedupe-io-error') {
+          sendJson(res, 500, result);
+          return;
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
       if (
         url.pathname === '/health' ||
         url.pathname === '/state' ||
         url.pathname === '/status' ||
         url.pathname === '/catalog' ||
-        url.pathname === '/model'
+        url.pathname === '/model' ||
+        url.pathname === SERVICE_SCHEDULE_PATH
       ) {
         sendJson(res, 405, { error: 'method not allowed' });
         return;

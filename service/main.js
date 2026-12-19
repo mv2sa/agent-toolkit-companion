@@ -78,7 +78,29 @@ var EVENT_TYPES = new Set(GUEST_SESSION_EVENT_TYPES);
 var SERVICE_HOST_PATH = "/service/call";
 var OPENCHAMBER_HOST_CALLBACK_URL_ENV = "OPENCHAMBER_HOST_CALLBACK_URL";
 var SERVICE_HOST_TIMEOUT_MS = 30000;
+var SERVICE_SCHEDULE_PATH = "/schedule";
+var SERVICE_SCHEDULE_WIRE_VERSION = 1;
 var SERVICE_SCHEDULE_IDLE_MS = 10 * 60000;
+var readServiceScheduleRequest = (body) => {
+  let wire;
+  try {
+    wire = JSON.parse(body);
+  } catch {
+    return null;
+  }
+  if (Object(wire) !== wire || wire === null)
+    return null;
+  const { v, requestId, id, at } = wire;
+  if (v !== SERVICE_SCHEDULE_WIRE_VERSION)
+    return null;
+  if (String(requestId) !== requestId || requestId.length === 0)
+    return null;
+  if (String(id) !== id || id.length === 0)
+    return null;
+  if (!Number.isFinite(at))
+    return null;
+  return { v: SERVICE_SCHEDULE_WIRE_VERSION, requestId, id, at: Number(at) };
+};
 var MENTIONS_IDLE_MS = 10 * 60000;
 class ServiceHostError extends Error {
   code;
@@ -225,6 +247,7 @@ var BROWSER_CONTROL_ACTIONS = [
 var BROWSER_PROVIDER_IDLE_MS = 10 * 60000;
 var CONTROL_ACTIONS = new Set(BROWSER_CONTROL_ACTIONS);
 var SOURCE_CONTROL_PROVIDER_IDLE_MS = 10 * 60000;
+var OPENCHAMBER_SERVICE_DATA_DIR = "OPENCHAMBER_SERVICE_DATA_DIR";
 var NOTIFICATIONS_PROVIDER_IDLE_MS = 10 * 60000;
 var TRACKER_PROVIDER_IDLE_MS = 10 * 60000;
 var QUOTA_PROVIDER_IDLE_MS = 10 * 60000;
@@ -233,17 +256,28 @@ var SURFACE_CONTROLLERS = ["none", "agent", "user"];
 var CONTROLLERS = new Set(SURFACE_CONTROLLERS);
 // service/runner.ts
 import { execFile } from "node:child_process";
+import fs2 from "node:fs/promises";
 import os from "node:os";
-import path from "node:path";
+import path2 from "node:path";
 
 // contract.ts
 var EXPECTED_MODEL_SCHEMA_VERSION = 1;
 var STATUS_SUMMARY_MAX = 60;
 var STATUS_RECHECK_CONTROL_ID = "recheck";
+var SETTING_TOOLKIT_PATH_ID = "toolkit-path";
+var SETTING_DOCTOR_ALERTS_ID = "doctor-alerts";
+var SCHEDULE_DOCTOR_CHECK_ID = "doctor-check";
+var DOCTOR_ALERT_NOTIFICATION_TAG = "toolkit-doctor";
+var TOOLKIT_PATH_MAX = 1024;
+var NOTIFY_TITLE_MAX = 120;
+var NOTIFY_BODY_MAX = 500;
 var STATUS_VALUE_MAX = 80;
 var STATUS_NOTE_MAX = 300;
 var STATUS_ISSUES_DISPLAY_MAX = 4;
 var STATUS_WARNINGS_DISPLAY_MAX = 3;
+var CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+var SHELL_META_RE = /[;&|$`<>()\[\]{}*?!~'"\\#%\s]/;
+var SAFE_ABS_POSIX_PATH_RE = /^\/[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)*$/;
 var ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][AB012]/g;
 var RELEASE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 var SECRET_PATTERN_RE = new RegExp([
@@ -548,9 +582,207 @@ function buildStatusView(input) {
     summary: buildStatusSummary({ releaseId: rawRelease, doctor })
   };
 }
+function validateToolkitPathSyntax(raw) {
+  if (typeof raw !== "string") {
+    return { ok: false, error: "Configured 'toolkit-path' must be an absolute executable path." };
+  }
+  if (CONTROL_CHAR_RE.test(raw)) {
+    return { ok: false, error: "Configured 'toolkit-path' contains disallowed control characters." };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Configured 'toolkit-path' cannot be empty." };
+  }
+  if (trimmed.length > TOOLKIT_PATH_MAX) {
+    return { ok: false, error: "Configured 'toolkit-path' exceeds the maximum allowed path length." };
+  }
+  if (SHELL_META_RE.test(trimmed)) {
+    return { ok: false, error: "Configured 'toolkit-path' contains disallowed shell metacharacters or whitespace." };
+  }
+  if (!trimmed.startsWith("/")) {
+    return { ok: false, error: "Configured 'toolkit-path' must be an absolute path starting with '/'." };
+  }
+  if (trimmed.endsWith("/") || trimmed.includes("//")) {
+    return { ok: false, error: "Configured 'toolkit-path' must point directly to an executable file." };
+  }
+  const segments = trimmed.split("/").slice(1);
+  if (segments.length === 0 || segments.some((segment) => segment === "." || segment === "..")) {
+    return { ok: false, error: "Configured 'toolkit-path' must not contain '.' or '..' path traversal segments." };
+  }
+  if (!SAFE_ABS_POSIX_PATH_RE.test(trimmed)) {
+    return { ok: false, error: "Configured 'toolkit-path' contains unsupported path characters." };
+  }
+  return { ok: true, path: trimmed };
+}
+function parseCompanionSettings(raw) {
+  const settings = raw && typeof raw === "object" ? raw : {};
+  const doctorAlerts = settings[SETTING_DOCTOR_ALERTS_ID] === "true";
+  const rawPath = settings[SETTING_TOOLKIT_PATH_ID];
+  if (typeof rawPath !== "string") {
+    return { toolkitPath: null, toolkitPathError: null, doctorAlerts };
+  }
+  if (CONTROL_CHAR_RE.test(rawPath)) {
+    return {
+      toolkitPath: null,
+      toolkitPathError: "Configured 'toolkit-path' contains disallowed control characters.",
+      doctorAlerts
+    };
+  }
+  if (rawPath.trim().length === 0) {
+    return { toolkitPath: null, toolkitPathError: null, doctorAlerts };
+  }
+  const validated = validateToolkitPathSyntax(rawPath);
+  if (!validated.ok) {
+    return { toolkitPath: null, toolkitPathError: validated.error, doctorAlerts };
+  }
+  return { toolkitPath: validated.path, toolkitPathError: null, doctorAlerts };
+}
+function buildDoctorAlertNotification(doctor) {
+  const sanitizedIssues = doctor.issues.map((issue) => sanitizeStatusText(issue, 160)).filter((issue) => issue.length > 0);
+  const count = doctor.issues.length;
+  const title = clampText(count > 0 ? `Doctor found ${count} configuration issue${count === 1 ? "" : "s"}` : "Toolkit doctor detected configuration drift", NOTIFY_TITLE_MAX);
+  let body;
+  if (sanitizedIssues.length === 0) {
+    body = "Open Agent Toolkit to inspect toolkit doctor details.";
+  } else {
+    const shown = sanitizedIssues.slice(0, 3);
+    const more = sanitizedIssues.length - shown.length;
+    const suffix = more > 0 ? `; +${more} more` : "";
+    body = clampText(`${shown.join("; ")}${suffix}`, NOTIFY_BODY_MAX);
+  }
+  return {
+    title,
+    body,
+    tag: DOCTOR_ALERT_NOTIFICATION_TAG
+  };
+}
+
+// service/dedupe.ts
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+var DEDUPE_FILENAME = "doctor-alert-state.json";
+var DEDUPE_SCHEMA_VERSION = 1;
+var DEDUPE_MAX_BYTES = 4096;
+var SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+
+class DedupeIoError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "DedupeIoError";
+  }
+}
+function computeDoctorDriftHash(sanitizedIssues) {
+  const normalized = [...new Set(sanitizedIssues.map((item) => item.trim()).filter((item) => item.length > 0))].sort();
+  const payload = JSON.stringify({ v: DEDUPE_SCHEMA_VERSION, issues: normalized });
+  return crypto.createHash("sha256").update(payload, "utf8").digest("hex");
+}
+async function assertValidDataDir(dataDir) {
+  if (!dataDir || !path.isAbsolute(dataDir)) {
+    throw new DedupeIoError("Service data directory is unavailable.");
+  }
+  let dirStat;
+  try {
+    dirStat = await fs.lstat(dataDir);
+  } catch {
+    throw new DedupeIoError("Service data directory could not be accessed.");
+  }
+  if (!dirStat.isDirectory()) {
+    throw new DedupeIoError("Service data directory is not a regular directory.");
+  }
+  return dataDir;
+}
+async function readDoctorAlertDedupeState(dataDir) {
+  const dir = await assertValidDataDir(dataDir);
+  const filePath = path.join(dir, DEDUPE_FILENAME);
+  let fileStat;
+  try {
+    fileStat = await fs.lstat(filePath);
+  } catch (err) {
+    const code = err?.code;
+    if (code === "ENOENT") {
+      return { v: DEDUPE_SCHEMA_VERSION, lastAlertHash: null, updatedAt: null };
+    }
+    throw new DedupeIoError("Could not inspect doctor alert dedupe state.");
+  }
+  if (!fileStat.isFile() || fileStat.size > DEDUPE_MAX_BYTES) {
+    throw new DedupeIoError("Doctor alert dedupe state file is invalid.");
+  }
+  let raw;
+  try {
+    raw = await fs.readFile(filePath, "utf8");
+  } catch {
+    throw new DedupeIoError("Could not read doctor alert dedupe state.");
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new DedupeIoError("Doctor alert dedupe state contains invalid JSON.");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new DedupeIoError("Doctor alert dedupe state has an unexpected shape.");
+  }
+  const record = parsed;
+  const validHash = record.lastAlertHash === null || typeof record.lastAlertHash === "string" && SHA256_HEX_RE.test(record.lastAlertHash);
+  const validUpdatedAt = record.updatedAt === null || typeof record.updatedAt === "number" && Number.isFinite(record.updatedAt);
+  if (record.v !== DEDUPE_SCHEMA_VERSION || !validHash || !validUpdatedAt) {
+    throw new DedupeIoError("Doctor alert dedupe state failed schema validation.");
+  }
+  return {
+    v: DEDUPE_SCHEMA_VERSION,
+    lastAlertHash: record.lastAlertHash,
+    updatedAt: record.updatedAt
+  };
+}
+async function writeDoctorAlertDedupeState(dataDir, state) {
+  const dir = await assertValidDataDir(dataDir);
+  const filePath = path.join(dir, DEDUPE_FILENAME);
+  try {
+    const existing = await fs.lstat(filePath);
+    if (!existing.isFile()) {
+      throw new DedupeIoError("Doctor alert dedupe target is not a regular file.");
+    }
+  } catch (err) {
+    if (err instanceof DedupeIoError)
+      throw err;
+    const code = err?.code;
+    if (code !== "ENOENT") {
+      throw new DedupeIoError("Could not inspect doctor alert dedupe target.");
+    }
+  }
+  const tmpPath = path.join(dir, `.${DEDUPE_FILENAME}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`);
+  const payload = JSON.stringify({
+    v: DEDUPE_SCHEMA_VERSION,
+    lastAlertHash: state.lastAlertHash,
+    updatedAt: state.updatedAt
+  });
+  let handle = null;
+  try {
+    handle = await fs.open(tmpPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 384);
+    await handle.writeFile(payload, "utf8");
+    await handle.chmod(384);
+    await handle.sync();
+    await handle.close();
+    handle = null;
+    await fs.rename(tmpPath, filePath);
+    await fs.chmod(filePath, 384);
+  } catch {
+    if (handle) {
+      await handle.close().catch(() => {
+        return;
+      });
+    }
+    await fs.unlink(tmpPath).catch(() => {
+      return;
+    });
+    throw new DedupeIoError("Could not persist doctor alert dedupe state.");
+  }
+}
 
 // service/runner.ts
 var TOOLKIT_TIMEOUT_MS = 15000;
+var SCHEDULE_DOCTOR_TIMEOUT_MS = 8000;
 var CATALOG_TIMEOUT_MS = 30000;
 var CATALOG_TTL_MS = 5 * 60 * 1000;
 var STATUS_TTL_MS = 30000;
@@ -560,10 +792,28 @@ var MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 
 class ToolkitCliError extends Error {
   enoent;
+  invalidPath;
   constructor(message, options = {}) {
     super(message);
     this.name = "ToolkitCliError";
     this.enoent = Boolean(options.enoent);
+    this.invalidPath = Boolean(options.invalidPath);
+  }
+}
+async function verifyExecutableToolkitPath(candidatePath) {
+  const syntax = validateToolkitPathSyntax(candidatePath);
+  if (!syntax.ok)
+    return syntax;
+  try {
+    const resolved = await fs2.realpath(syntax.path);
+    const stat = await fs2.stat(resolved);
+    if (!stat.isFile()) {
+      return { ok: false, error: "Configured 'toolkit-path' is not a regular executable file." };
+    }
+    await fs2.access(resolved, fs2.constants.X_OK);
+    return { ok: true, path: syntax.path };
+  } catch {
+    return { ok: false, error: "Configured 'toolkit-path' is not an executable file." };
   }
 }
 var ALLOWED_ENV_KEYS = [
@@ -596,8 +846,8 @@ function buildChildEnv(sourceEnv = process.env) {
       out[key] = value;
   }
   const home = out.HOME || os.homedir();
-  const extraDirs = [path.join(home, ".local", "bin"), path.join(home, ".opencode", "bin")];
-  const sep = path.delimiter;
+  const extraDirs = [path2.join(home, ".local", "bin"), path2.join(home, ".opencode", "bin")];
+  const sep = path2.delimiter;
   const existing = (out.PATH ?? "").split(sep).filter(Boolean);
   const merged = [];
   for (const dir of [...extraDirs, ...existing]) {
@@ -636,11 +886,15 @@ function sanitizeCliError(binary, result) {
 
 class CompanionRunner {
   env;
+  dataDir;
   now;
   children = new Set;
   execFn;
+  verifyExecutableFn;
   serviceHost;
   mutationTail = Promise.resolve();
+  scheduleTail = Promise.resolve();
+  settingsInflight = null;
   catalogModels = [];
   catalogFetchedAt = null;
   catalogError = null;
@@ -654,12 +908,14 @@ class CompanionRunner {
   stopped = false;
   constructor(options = {}) {
     this.env = buildChildEnv(options.env ?? process.env);
+    this.dataDir = options.dataDir ?? options.env?.[OPENCHAMBER_SERVICE_DATA_DIR];
     this.now = options.now ?? Date.now;
     this.execFn = options.execFn ?? this.defaultExec;
+    this.verifyExecutableFn = options.verifyExecutableFn ?? verifyExecutableToolkitPath;
     this.serviceHost = options.serviceHost;
   }
   scheduleNeedsConfiguration(message) {
-    if (!this.serviceHost || this.stopped)
+    if (!this.serviceHost?.needsConfiguration || this.stopped)
       return;
     if (this.needsConfigLoop !== null) {
       if (this.needsConfigTarget === message)
@@ -707,6 +963,43 @@ class CompanionRunner {
       await this.needsConfigLoop;
     }
   }
+  readCompanionSettings() {
+    if (!this.serviceHost?.readSettings) {
+      return Promise.resolve(parseCompanionSettings(null));
+    }
+    if (this.settingsInflight)
+      return this.settingsInflight;
+    const job = (async () => {
+      try {
+        const raw = await this.serviceHost.readSettings();
+        return parseCompanionSettings(raw);
+      } catch {
+        return parseCompanionSettings(null);
+      }
+    })().finally(() => {
+      if (this.settingsInflight === job) {
+        this.settingsInflight = null;
+      }
+    });
+    this.settingsInflight = job;
+    return job;
+  }
+  async resolveToolkitBinary(preloaded) {
+    const settings = preloaded ?? await this.readCompanionSettings();
+    if (settings.toolkitPathError) {
+      this.scheduleNeedsConfiguration(settings.toolkitPathError);
+      throw new ToolkitCliError(settings.toolkitPathError, { invalidPath: true });
+    }
+    if (settings.toolkitPath) {
+      const verified = await this.verifyExecutableFn(settings.toolkitPath);
+      if (!verified.ok) {
+        this.scheduleNeedsConfiguration(verified.error);
+        throw new ToolkitCliError(verified.error, { invalidPath: true });
+      }
+      return verified.path;
+    }
+    return "toolkit";
+  }
   updateStatusCacheIfCurrent(gen, toolkit, doctor) {
     if (this.statusGen !== gen)
       return;
@@ -752,8 +1045,12 @@ class CompanionRunner {
     });
     this.children.add(child);
   });
-  async runToolkitJson(args, allowNonZeroJson = false) {
-    const res = await this.execFn("toolkit", args, { timeoutMs: TOOLKIT_TIMEOUT_MS, env: this.env });
+  async runToolkitJson(args, allowNonZeroJson = false, options = {}) {
+    const binary = await this.resolveToolkitBinary(options.settings);
+    const res = await this.execFn(binary, args, {
+      timeoutMs: options.timeoutMs ?? TOOLKIT_TIMEOUT_MS,
+      env: this.env
+    });
     if (res.code === 0 || allowNonZeroJson && res.stdout.trim().startsWith("{")) {
       let parsed;
       try {
@@ -773,8 +1070,8 @@ class CompanionRunner {
     const raw = await this.runToolkitJson(["model", "list"]);
     return parseToolkitModelsState(raw);
   }
-  async getDoctor() {
-    const raw = await this.runToolkitJson(["doctor", "--skip-cli"], true);
+  async getDoctor(options = {}) {
+    const raw = await this.runToolkitJson(["doctor", "--skip-cli"], true, options);
     return parseToolkitDoctorState(raw);
   }
   async setOrClearModel(target, model) {
@@ -886,6 +1183,84 @@ class CompanionRunner {
     this.statusInflight = job;
     return job;
   }
+  async runScheduledDoctorCheck() {
+    const prev = this.scheduleTail;
+    let release;
+    this.scheduleTail = new Promise((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      const settings = await this.readCompanionSettings();
+      if (!settings.doctorAlerts) {
+        return { ok: true, status: "disabled", notified: false };
+      }
+      let doctor;
+      try {
+        doctor = await this.getDoctor({ timeoutMs: SCHEDULE_DOCTOR_TIMEOUT_MS, settings });
+      } catch {
+        return { ok: false, status: "toolkit-error", notified: false };
+      }
+      let dedupeState;
+      try {
+        dedupeState = await readDoctorAlertDedupeState(this.dataDir);
+      } catch (err) {
+        if (err instanceof DedupeIoError) {
+          return { ok: false, status: "dedupe-io-error", notified: false };
+        }
+        return { ok: false, status: "dedupe-io-error", notified: false };
+      }
+      if (doctor.ok) {
+        if (dedupeState.lastAlertHash !== null) {
+          try {
+            await writeDoctorAlertDedupeState(this.dataDir, {
+              v: 1,
+              lastAlertHash: null,
+              updatedAt: this.now()
+            });
+          } catch {
+            return { ok: false, status: "dedupe-io-error", notified: false };
+          }
+        }
+        return { ok: true, status: "healthy", notified: false };
+      }
+      const sanitizedIssues = doctor.issues.map((issue) => sanitizeStatusText(issue, 160)).filter((issue) => issue.length > 0);
+      const driftHash = computeDoctorDriftHash(sanitizedIssues.length > 0 ? sanitizedIssues : ["doctor-unhealthy"]);
+      if (dedupeState.lastAlertHash === driftHash) {
+        return { ok: true, status: "deduplicated", notified: false };
+      }
+      if (!this.serviceHost?.notify) {
+        return { ok: true, status: "notify-unavailable", notified: false };
+      }
+      try {
+        await writeDoctorAlertDedupeState(this.dataDir, {
+          v: 1,
+          lastAlertHash: driftHash,
+          updatedAt: this.now()
+        });
+      } catch {
+        return { ok: false, status: "dedupe-io-error", notified: false };
+      }
+      const notification = buildDoctorAlertNotification(doctor);
+      try {
+        const result = await this.serviceHost.notify(notification);
+        if (!result.delivered) {
+          await writeDoctorAlertDedupeState(this.dataDir, dedupeState).catch(() => {
+            return;
+          });
+          return { ok: true, status: "muted", notified: false };
+        }
+        return { ok: true, status: "notified", notified: true };
+      } catch {
+        await writeDoctorAlertDedupeState(this.dataDir, dedupeState).catch(() => {
+          return;
+        });
+        return { ok: true, status: "notify-failed", notified: false };
+      }
+    } finally {
+      release();
+    }
+  }
   stop() {
     this.stopped = true;
     for (const child of this.children) {
@@ -898,7 +1273,7 @@ class CompanionRunner {
 }
 
 // service/server.ts
-import crypto from "node:crypto";
+import crypto2 from "node:crypto";
 import http from "node:http";
 var MAX_BODY_BYTES = 8 * 1024;
 function authorized(header, expectedToken) {
@@ -909,7 +1284,7 @@ function authorized(header, expectedToken) {
   const b = Buffer.from(expectedToken, "utf8");
   if (a.length !== b.length)
     return false;
-  return crypto.timingSafeEqual(a, b);
+  return crypto2.timingSafeEqual(a, b);
 }
 function sendJson(res, status, body) {
   if (res.headersSent || res.destroyed)
@@ -926,7 +1301,7 @@ class PayloadTooLargeError extends Error {
 
 class InvalidJsonError extends Error {
 }
-function readJsonBody(req) {
+function readTextBody(req) {
   return new Promise((resolve, reject) => {
     const contentLength = Number(req.headers["content-length"]);
     if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
@@ -955,20 +1330,22 @@ function readJsonBody(req) {
         reject(new PayloadTooLargeError("Request body too large."));
         return;
       }
-      let parsed;
-      try {
-        parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-      } catch {
-        reject(new InvalidJsonError("Request body must be valid JSON."));
-        return;
-      }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        reject(new InvalidJsonError("Request body must be a JSON object."));
-        return;
-      }
-      resolve(parsed);
+      resolve(Buffer.concat(chunks).toString("utf8"));
     });
   });
+}
+async function readJsonBody(req) {
+  const raw = await readTextBody(req);
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new InvalidJsonError("Request body must be valid JSON.");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new InvalidJsonError("Request body must be a JSON object.");
+  }
+  return parsed;
 }
 function createCompanionServer(options) {
   const { runner, token } = options;
@@ -1047,7 +1424,26 @@ function createCompanionServer(options) {
         sendJson(res, 200, updated);
         return;
       }
-      if (url.pathname === "/health" || url.pathname === "/state" || url.pathname === "/status" || url.pathname === "/catalog" || url.pathname === "/model") {
+      if (req.method === "POST" && url.pathname === SERVICE_SCHEDULE_PATH) {
+        const rawBody = await readTextBody(req);
+        const scheduleReq = readServiceScheduleRequest(rawBody);
+        if (!scheduleReq) {
+          sendJson(res, 400, { error: "invalid schedule request" });
+          return;
+        }
+        if (scheduleReq.id !== SCHEDULE_DOCTOR_CHECK_ID) {
+          sendJson(res, 400, { error: "unknown schedule id" });
+          return;
+        }
+        const result = await runner.runScheduledDoctorCheck();
+        if (!result.ok && result.status === "dedupe-io-error") {
+          sendJson(res, 500, result);
+          return;
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+      if (url.pathname === "/health" || url.pathname === "/state" || url.pathname === "/status" || url.pathname === "/catalog" || url.pathname === "/model" || url.pathname === SERVICE_SCHEDULE_PATH) {
         sendJson(res, 405, { error: "method not allowed" });
         return;
       }
@@ -1072,7 +1468,10 @@ if (!Number.isInteger(port) || port < 1 || port > 65535 || !token) {
   throw new Error("OpenChamber service configuration unavailable.");
 }
 var serviceHost = process.env[OPENCHAMBER_HOST_CALLBACK_URL_ENV] ? createServiceHost({ env: process.env }) : undefined;
-var runner = new CompanionRunner({ serviceHost });
+var runner = new CompanionRunner({
+  serviceHost,
+  dataDir: process.env[OPENCHAMBER_SERVICE_DATA_DIR]
+});
 var server = createCompanionServer({ runner, token });
 var shutdown = () => {
   runner.stop();

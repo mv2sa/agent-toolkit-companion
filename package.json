@@ -42,9 +42,38 @@
         },
         "title": "Agent Toolkit"
       },
+      "capabilities": [
+        "notify"
+      ],
+      "settings": [
+        {
+          "title": "Agent Toolkit",
+          "fields": [
+            {
+              "id": "toolkit-path",
+              "type": "text",
+              "label": "Toolkit executable path",
+              "description": "Optional absolute path to the toolkit binary when not on PATH."
+            },
+            {
+              "id": "doctor-alerts",
+              "type": "boolean",
+              "label": "Daily doctor alerts",
+              "description": "Notify when scheduled toolkit doctor checks detect configuration drift.",
+              "default": false
+            }
+          ]
+        }
+      ],
       "service": {
         "entry": "service/main.js",
         "runtime": "host",
+        "schedule": [
+          {
+            "id": "doctor-check",
+            "cron": "0 14 * * *"
+          }
+        ],
         "permissions": {
           "exec": [
             "toolkit",

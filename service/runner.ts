@@ -1,21 +1,39 @@
 import { execFile, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import type { GuestStatusView, ServiceHost } from '@openchamber/sdk';
 import {
+  OPENCHAMBER_SERVICE_DATA_DIR,
+  type GuestStatusView,
+  type ServiceHost,
+} from '@openchamber/sdk';
+import {
+  buildDoctorAlertNotification,
   buildStatusView,
   containsSensitiveText,
   isValidBaseModel,
   isValidModelRef,
   isValidTarget,
+  parseCompanionSettings,
   parseToolkitDoctorState,
   parseToolkitModelsState,
+  sanitizeStatusText,
+  validateToolkitPathSyntax,
   type CatalogSnapshot,
+  type CompanionSettings,
   type ToolkitDoctorState,
   type ToolkitModelsState,
+  type ToolkitPathValidation,
 } from '../contract.ts';
+import {
+  DedupeIoError,
+  computeDoctorDriftHash,
+  readDoctorAlertDedupeState,
+  writeDoctorAlertDedupeState,
+} from './dedupe.ts';
 
 export const TOOLKIT_TIMEOUT_MS = 15_000;
+export const SCHEDULE_DOCTOR_TIMEOUT_MS = 8_000;
 export const CATALOG_TIMEOUT_MS = 30_000;
 export const CATALOG_TTL_MS = 5 * 60 * 1000;
 export const STATUS_TTL_MS = 30_000;
@@ -24,15 +42,50 @@ export const TOOLKIT_MISSING_CONFIG_MESSAGE =
   "Install mv2sa/agent-toolkit and make 'toolkit' available on PATH.";
 const MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 
-export type CompanionServiceHost = Pick<ServiceHost, 'needsConfiguration'>;
+export type CompanionServiceHost = Partial<Pick<ServiceHost, 'needsConfiguration' | 'readSettings' | 'notify'>>;
+
+export type ScheduledDoctorCheckStatus =
+  | 'disabled'
+  | 'healthy'
+  | 'notified'
+  | 'deduplicated'
+  | 'muted'
+  | 'notify-unavailable'
+  | 'notify-failed'
+  | 'dedupe-io-error'
+  | 'toolkit-error';
+
+export interface ScheduledDoctorCheckResult {
+  ok: boolean;
+  status: ScheduledDoctorCheckStatus;
+  notified: boolean;
+}
 
 export class ToolkitCliError extends Error {
   readonly enoent: boolean;
+  readonly invalidPath: boolean;
 
-  constructor(message: string, options: { enoent?: boolean } = {}) {
+  constructor(message: string, options: { enoent?: boolean; invalidPath?: boolean } = {}) {
     super(message);
     this.name = 'ToolkitCliError';
     this.enoent = Boolean(options.enoent);
+    this.invalidPath = Boolean(options.invalidPath);
+  }
+}
+
+export async function verifyExecutableToolkitPath(candidatePath: string): Promise<ToolkitPathValidation> {
+  const syntax = validateToolkitPathSyntax(candidatePath);
+  if (!syntax.ok) return syntax;
+  try {
+    const resolved = await fs.realpath(syntax.path);
+    const stat = await fs.stat(resolved);
+    if (!stat.isFile()) {
+      return { ok: false, error: "Configured 'toolkit-path' is not a regular executable file." };
+    }
+    await fs.access(resolved, fs.constants.X_OK);
+    return { ok: true, path: syntax.path };
+  } catch {
+    return { ok: false, error: "Configured 'toolkit-path' is not an executable file." };
   }
 }
 
@@ -110,11 +163,15 @@ export function sanitizeCliError(binary: string, result: ExecResult): string {
 
 export class CompanionRunner {
   private readonly env: Record<string, string>;
+  private readonly dataDir: string | undefined;
   private readonly now: () => number;
   private readonly children = new Set<ChildProcess>();
   private readonly execFn: ExecRunner;
+  private readonly verifyExecutableFn: (candidatePath: string) => Promise<ToolkitPathValidation>;
   private readonly serviceHost: CompanionServiceHost | undefined;
   private mutationTail: Promise<void> = Promise.resolve();
+  private scheduleTail: Promise<void> = Promise.resolve();
+  private settingsInflight: Promise<CompanionSettings> | null = null;
   private catalogModels: string[] = [];
   private catalogFetchedAt: number | null = null;
   private catalogError: string | null = null;
@@ -129,18 +186,22 @@ export class CompanionRunner {
 
   constructor(options: {
     env?: NodeJS.ProcessEnv;
+    dataDir?: string;
     now?: () => number;
     execFn?: ExecRunner;
+    verifyExecutableFn?: (candidatePath: string) => Promise<ToolkitPathValidation>;
     serviceHost?: CompanionServiceHost;
   } = {}) {
     this.env = buildChildEnv(options.env ?? process.env);
+    this.dataDir = options.dataDir ?? options.env?.[OPENCHAMBER_SERVICE_DATA_DIR];
     this.now = options.now ?? Date.now;
     this.execFn = options.execFn ?? this.defaultExec;
+    this.verifyExecutableFn = options.verifyExecutableFn ?? verifyExecutableToolkitPath;
     this.serviceHost = options.serviceHost;
   }
 
   private scheduleNeedsConfiguration(message: string | null): void {
-    if (!this.serviceHost || this.stopped) return;
+    if (!this.serviceHost?.needsConfiguration || this.stopped) return;
     if (this.needsConfigLoop !== null) {
       if (this.needsConfigTarget === message) return;
       this.needsConfigTarget = message;
@@ -159,7 +220,7 @@ export class CompanionRunner {
             break;
           }
           try {
-            await this.serviceHost!.needsConfiguration(next);
+            await this.serviceHost!.needsConfiguration!(next);
             this.needsConfigCommitted = next;
             if (this.needsConfigTarget === next) {
               this.needsConfigTarget = undefined;
@@ -188,6 +249,44 @@ export class CompanionRunner {
     while (this.needsConfigLoop) {
       await this.needsConfigLoop;
     }
+  }
+
+  readCompanionSettings(): Promise<CompanionSettings> {
+    if (!this.serviceHost?.readSettings) {
+      return Promise.resolve(parseCompanionSettings(null));
+    }
+    if (this.settingsInflight) return this.settingsInflight;
+    const job = (async (): Promise<CompanionSettings> => {
+      try {
+        const raw = await this.serviceHost!.readSettings!();
+        return parseCompanionSettings(raw);
+      } catch {
+        return parseCompanionSettings(null);
+      }
+    })().finally(() => {
+      if (this.settingsInflight === job) {
+        this.settingsInflight = null;
+      }
+    });
+    this.settingsInflight = job;
+    return job;
+  }
+
+  private async resolveToolkitBinary(preloaded?: CompanionSettings): Promise<string> {
+    const settings = preloaded ?? await this.readCompanionSettings();
+    if (settings.toolkitPathError) {
+      this.scheduleNeedsConfiguration(settings.toolkitPathError);
+      throw new ToolkitCliError(settings.toolkitPathError, { invalidPath: true });
+    }
+    if (settings.toolkitPath) {
+      const verified = await this.verifyExecutableFn(settings.toolkitPath);
+      if (!verified.ok) {
+        this.scheduleNeedsConfiguration(verified.error);
+        throw new ToolkitCliError(verified.error, { invalidPath: true });
+      }
+      return verified.path;
+    }
+    return 'toolkit';
   }
 
   private updateStatusCacheIfCurrent(gen: number, toolkit: ToolkitModelsState, doctor: ToolkitDoctorState): void {
@@ -240,8 +339,16 @@ export class CompanionRunner {
     this.children.add(child);
   });
 
-  private async runToolkitJson(args: readonly string[], allowNonZeroJson = false): Promise<unknown> {
-    const res = await this.execFn('toolkit', args, { timeoutMs: TOOLKIT_TIMEOUT_MS, env: this.env });
+  private async runToolkitJson(
+    args: readonly string[],
+    allowNonZeroJson = false,
+    options: { timeoutMs?: number; settings?: CompanionSettings } = {},
+  ): Promise<unknown> {
+    const binary = await this.resolveToolkitBinary(options.settings);
+    const res = await this.execFn(binary, args, {
+      timeoutMs: options.timeoutMs ?? TOOLKIT_TIMEOUT_MS,
+      env: this.env,
+    });
     if (res.code === 0 || (allowNonZeroJson && res.stdout.trim().startsWith('{'))) {
       let parsed: unknown;
       try {
@@ -263,9 +370,9 @@ export class CompanionRunner {
     return parseToolkitModelsState(raw);
   }
 
-  async getDoctor(): Promise<ToolkitDoctorState> {
+  async getDoctor(options: { timeoutMs?: number; settings?: CompanionSettings } = {}): Promise<ToolkitDoctorState> {
     // doctor returns exit code 1 when ok=false; stdout still holds structured JSON.
-    const raw = await this.runToolkitJson(['doctor', '--skip-cli'], true);
+    const raw = await this.runToolkitJson(['doctor', '--skip-cli'], true, options);
     return parseToolkitDoctorState(raw);
   }
 
@@ -392,6 +499,91 @@ export class CompanionRunner {
 
     this.statusInflight = job;
     return job;
+  }
+
+  async runScheduledDoctorCheck(): Promise<ScheduledDoctorCheckResult> {
+    const prev = this.scheduleTail;
+    let release!: () => void;
+    this.scheduleTail = new Promise<void>((resolve) => { release = resolve; });
+    await prev;
+    try {
+      const settings = await this.readCompanionSettings();
+      if (!settings.doctorAlerts) {
+        return { ok: true, status: 'disabled', notified: false };
+      }
+
+      let doctor: ToolkitDoctorState;
+      try {
+        doctor = await this.getDoctor({ timeoutMs: SCHEDULE_DOCTOR_TIMEOUT_MS, settings });
+      } catch {
+        return { ok: false, status: 'toolkit-error', notified: false };
+      }
+
+      let dedupeState;
+      try {
+        dedupeState = await readDoctorAlertDedupeState(this.dataDir);
+      } catch (err) {
+        if (err instanceof DedupeIoError) {
+          return { ok: false, status: 'dedupe-io-error', notified: false };
+        }
+        return { ok: false, status: 'dedupe-io-error', notified: false };
+      }
+
+      if (doctor.ok) {
+        if (dedupeState.lastAlertHash !== null) {
+          try {
+            await writeDoctorAlertDedupeState(this.dataDir, {
+              v: 1,
+              lastAlertHash: null,
+              updatedAt: this.now(),
+            });
+          } catch {
+            return { ok: false, status: 'dedupe-io-error', notified: false };
+          }
+        }
+        return { ok: true, status: 'healthy', notified: false };
+      }
+
+      const sanitizedIssues = doctor.issues
+        .map((issue) => sanitizeStatusText(issue, 160))
+        .filter((issue) => issue.length > 0);
+      const driftHash = computeDoctorDriftHash(
+        sanitizedIssues.length > 0 ? sanitizedIssues : ['doctor-unhealthy'],
+      );
+      if (dedupeState.lastAlertHash === driftHash) {
+        return { ok: true, status: 'deduplicated', notified: false };
+      }
+
+      if (!this.serviceHost?.notify) {
+        return { ok: true, status: 'notify-unavailable', notified: false };
+      }
+
+      // Persist dedupe state (0600, atomic) before sending so I/O failures fail closed without alert spam.
+      try {
+        await writeDoctorAlertDedupeState(this.dataDir, {
+          v: 1,
+          lastAlertHash: driftHash,
+          updatedAt: this.now(),
+        });
+      } catch {
+        return { ok: false, status: 'dedupe-io-error', notified: false };
+      }
+
+      const notification = buildDoctorAlertNotification(doctor);
+      try {
+        const result = await this.serviceHost.notify(notification);
+        if (!result.delivered) {
+          await writeDoctorAlertDedupeState(this.dataDir, dedupeState).catch(() => undefined);
+          return { ok: true, status: 'muted', notified: false };
+        }
+        return { ok: true, status: 'notified', notified: true };
+      } catch {
+        await writeDoctorAlertDedupeState(this.dataDir, dedupeState).catch(() => undefined);
+        return { ok: true, status: 'notify-failed', notified: false };
+      }
+    } finally {
+      release();
+    }
   }
 
   stop(): void {

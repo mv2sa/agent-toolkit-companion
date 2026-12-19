@@ -1,16 +1,27 @@
 import { describe, expect, test } from 'bun:test';
+import fs from 'node:fs/promises';
 import http from 'node:http';
+import path from 'node:path';
 import {
   createServiceHost,
+  isServiceScheduleCron,
   OPENCHAMBER_HOST_CALLBACK_URL_ENV,
   SERVICE_HOST_PATH,
+  SERVICE_SCHEDULE_PATH,
+  SERVICE_SCHEDULE_WIRE_VERSION,
+  type GuestNotifyRequest,
   type GuestStatusView,
 } from '@openchamber/sdk';
-import { guestStatusViewSchema } from '@openchamber/sdk/schemas';
+import { guestNotifyRequestSchema, guestStatusViewSchema } from '@openchamber/sdk/schemas';
 import {
+  DOCTOR_ALERT_NOTIFICATION_TAG,
   INHERIT_OPTION_ID,
   PAGE_DIRTY_REASON_MAX,
+  SCHEDULE_DOCTOR_CHECK_ID,
+  SETTING_DOCTOR_ALERTS_ID,
+  SETTING_TOOLKIT_PATH_ID,
   STATUS_SUMMARY_MAX,
+  buildDoctorAlertNotification,
   buildStatusSummary,
   buildStatusView,
   countActiveModelOverrides,
@@ -18,6 +29,7 @@ import {
   isValidModelRef,
   isValidTarget,
   joinModelRef,
+  parseCompanionSettings,
   parseToolkitDoctorState,
   parseToolkitModelsState,
   sanitizeReleaseId,
@@ -25,7 +37,9 @@ import {
   splitModelRef,
   summarizePageDirty,
   toHostModelRef,
+  validateToolkitPathSyntax,
 } from '../contract.ts';
+import { DEDUPE_FILENAME } from '../service/dedupe.ts';
 import {
   CompanionRunner,
   STATUS_TTL_MS,
@@ -33,6 +47,7 @@ import {
   buildChildEnv,
   parseModelCatalogStdout,
   sanitizeCliError,
+  verifyExecutableToolkitPath,
   type ExecRunner,
 } from '../service/runner.ts';
 import { createCompanionServer } from '../service/server.ts';
@@ -928,5 +943,463 @@ describe('host model picker and status view helpers', () => {
     expect(overflowView.rows.some((row) => row.id === 'more-notes')).toBe(true);
     expect(JSON.stringify(overflowView)).not.toContain('/home/alice');
     expect(overflowView.summary).toBe('8 doctor issues');
+  });
+});
+
+describe('native settings, toolkit-path validation, and scheduled doctor alerts', () => {
+  test('validates package.json contributes.settings against OpenChamber settings-schemas rules', async () => {
+    const raw = await fs.readFile(path.resolve(import.meta.dir, '../package.json'), 'utf8');
+    const pkg = JSON.parse(raw) as {
+      openchamber: {
+        contributes: {
+          capabilities?: string[];
+          service?: { schedule?: Array<{ id: string; cron: string }> };
+          settings?: Array<{
+            title: string;
+            fields: Array<{
+              id: string;
+              type: string;
+              label: string;
+              description?: string;
+              default?: unknown;
+              secret?: boolean;
+              options?: Array<{ value: string; label: string }>;
+            }>;
+          }>;
+        };
+      };
+    };
+    const { contributes } = pkg.openchamber;
+    expect(contributes.capabilities).toContain('notify');
+    expect(contributes.service?.schedule).toEqual([
+      { id: SCHEDULE_DOCTOR_CHECK_ID, cron: '0 14 * * *' },
+    ]);
+    expect(isServiceScheduleCron('0 14 * * *')).toBe(true);
+
+    const sections = contributes.settings;
+    expect(Array.isArray(sections)).toBe(true);
+    expect(sections!.length).toBeGreaterThanOrEqual(1);
+    expect(sections!.length).toBeLessThanOrEqual(8);
+
+    const idRe = /^[a-z][a-z0-9-]*$/;
+    const seenIds = new Set<string>();
+    for (const section of sections!) {
+      expect(Object.keys(section).sort()).toEqual(['fields', 'title']);
+      expect(section.title.trim().length).toBeGreaterThanOrEqual(1);
+      expect(section.title.trim().length).toBeLessThanOrEqual(120);
+      expect(section.fields.length).toBeGreaterThanOrEqual(1);
+      expect(section.fields.length).toBeLessThanOrEqual(32);
+      for (const field of section.fields) {
+        expect(idRe.test(field.id)).toBe(true);
+        expect(field.id.length).toBeLessThanOrEqual(64);
+        expect(field.id).not.toBe('constructor');
+        expect(field.id).not.toBe('prototype');
+        expect(seenIds.has(field.id)).toBe(false);
+        seenIds.add(field.id);
+        expect(field.label.trim().length).toBeGreaterThanOrEqual(1);
+        expect(field.label.trim().length).toBeLessThanOrEqual(120);
+        if (field.description !== undefined) {
+          expect(field.description.trim().length).toBeGreaterThanOrEqual(1);
+          expect(field.description.trim().length).toBeLessThanOrEqual(500);
+        }
+        if (field.type === 'text') {
+          if (field.default !== undefined) {
+            expect(typeof field.default).toBe('string');
+            expect((field.default as string).length).toBeLessThanOrEqual(2000);
+          }
+          expect(!(field.secret && field.default !== undefined)).toBe(true);
+        } else if (field.type === 'boolean') {
+          if (field.default !== undefined) {
+            expect(typeof field.default).toBe('boolean');
+          }
+        } else {
+          throw new Error(`Unexpected field type ${field.type}`);
+        }
+      }
+    }
+    expect(seenIds.has(SETTING_TOOLKIT_PATH_ID)).toBe(true);
+    expect(seenIds.has(SETTING_DOCTOR_ALERTS_ID)).toBe(true);
+  });
+
+  test('parses wire settings and strictly rejects unsafe toolkit-path values', () => {
+    expect(parseCompanionSettings(undefined)).toEqual({
+      toolkitPath: null,
+      toolkitPathError: null,
+      doctorAlerts: false,
+    });
+    expect(parseCompanionSettings({
+      [SETTING_TOOLKIT_PATH_ID]: '  ',
+      [SETTING_DOCTOR_ALERTS_ID]: 'false',
+    })).toEqual({
+      toolkitPath: null,
+      toolkitPathError: null,
+      doctorAlerts: false,
+    });
+    expect(parseCompanionSettings({
+      [SETTING_TOOLKIT_PATH_ID]: '/usr/local/bin/toolkit',
+      [SETTING_DOCTOR_ALERTS_ID]: 'true',
+    })).toEqual({
+      toolkitPath: '/usr/local/bin/toolkit',
+      toolkitPathError: null,
+      doctorAlerts: true,
+    });
+
+    const badPaths = [
+      'toolkit',
+      './toolkit',
+      'bin/toolkit',
+      '~/.local/bin/toolkit',
+      '/usr/local/../bin/toolkit',
+      '/usr/local/./bin/toolkit',
+      '/usr/bin/toolkit;id',
+      '/usr/bin/toolkit && rm -rf /',
+      '/usr/bin/$(whoami)',
+      '/usr/bin/`id`',
+      '/usr/bin/toolkit|cat',
+      '/usr/bin/toolkit\nid',
+      '/usr/bin/toolkit\0',
+      '/usr/bin/toolkit with space',
+      '/usr/bin/',
+      '//usr/bin/toolkit',
+    ];
+    for (const candidate of badPaths) {
+      expect(validateToolkitPathSyntax(candidate).ok).toBe(false);
+      const parsed = parseCompanionSettings({ [SETTING_TOOLKIT_PATH_ID]: candidate });
+      expect(parsed.toolkitPath).toBeNull();
+      expect(parsed.toolkitPathError).not.toBeNull();
+    }
+  });
+
+  test('verifies executable files on disk and rejects directories, non-executables, and missing files', async () => {
+    const tmpDir = await fs.mkdtemp('/tmp/opencode/companion-path-test-');
+    try {
+      const execFile = path.join(tmpDir, 'toolkit');
+      const symlinkFile = path.join(tmpDir, 'toolkit-link');
+      const nonExecFile = path.join(tmpDir, 'toolkit-noexec');
+      const subDir = path.join(tmpDir, 'dir');
+
+      await fs.writeFile(execFile, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+      await fs.chmod(execFile, 0o700);
+      await fs.symlink(execFile, symlinkFile);
+      await fs.writeFile(nonExecFile, '#!/bin/sh\nexit 0\n', { mode: 0o600 });
+      await fs.chmod(nonExecFile, 0o600);
+      await fs.mkdir(subDir, { mode: 0o700 });
+
+      expect(await verifyExecutableToolkitPath(execFile)).toEqual({ ok: true, path: execFile });
+      expect(await verifyExecutableToolkitPath(symlinkFile)).toEqual({ ok: true, path: symlinkFile });
+      expect((await verifyExecutableToolkitPath(nonExecFile)).ok).toBe(false);
+      expect((await verifyExecutableToolkitPath(subDir)).ok).toBe(false);
+      expect((await verifyExecutableToolkitPath(path.join(tmpDir, 'missing'))).ok).toBe(false);
+      expect((await verifyExecutableToolkitPath('../toolkit')).ok).toBe(false);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('uses validated toolkit-path from serviceHost.readSettings() and fails closed on invalid paths', async () => {
+    const tmpDir = await fs.mkdtemp('/tmp/opencode/companion-settings-runner-');
+    const validBinary = path.join(tmpDir, 'toolkit-custom');
+    const nonExecBinary = path.join(tmpDir, 'toolkit-readonly');
+    await fs.writeFile(validBinary, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    await fs.chmod(validBinary, 0o700);
+    await fs.writeFile(nonExecBinary, '#!/bin/sh\nexit 0\n', { mode: 0o600 });
+    await fs.chmod(nonExecBinary, 0o600);
+
+    let currentSettings: Record<string, string> = { [SETTING_TOOLKIT_PATH_ID]: validBinary };
+    const execFiles: string[] = [];
+    const configNotices: Array<string | null> = [];
+
+    const mockExec: ExecRunner = async (file, args) => {
+      execFiles.push(file);
+      if (args[0] === 'model') {
+        return { code: 0, signal: null, stdout: sampleToolkitJson(null), stderr: '' };
+      }
+      return { code: 0, signal: null, stdout: sampleDoctorJson(true), stderr: '' };
+    };
+
+    const runner = new CompanionRunner({
+      execFn: mockExec,
+      serviceHost: {
+        readSettings: async () => currentSettings,
+        needsConfiguration: async (message) => {
+          configNotices.push(message);
+          return { saved: true };
+        },
+      },
+    });
+
+    try {
+      // Valid executable toolkit-path is invoked directly.
+      const models = await runner.getModels();
+      await runner.flushNeedsConfiguration();
+      expect(models.schema_version).toBe(1);
+      expect(execFiles).toEqual([validBinary]);
+      expect(configNotices).toEqual([null]);
+
+      // Shell metacharacter path fails closed without invoking execFn.
+      currentSettings = { [SETTING_TOOLKIT_PATH_ID]: `${validBinary};id` };
+      await expect(runner.getModels()).rejects.toThrow('shell metacharacters');
+      await runner.flushNeedsConfiguration();
+      expect(execFiles).toEqual([validBinary]);
+      expect(configNotices[configNotices.length - 1]).toContain('toolkit-path');
+
+      // Non-executable file fails closed without invoking execFn.
+      currentSettings = { [SETTING_TOOLKIT_PATH_ID]: nonExecBinary };
+      await expect(runner.getModels()).rejects.toThrow('executable');
+      await runner.flushNeedsConfiguration();
+      expect(execFiles).toEqual([validBinary]);
+
+      // Clearing toolkit-path falls back cleanly to PATH 'toolkit' and clears needsConfiguration.
+      currentSettings = { [SETTING_TOOLKIT_PATH_ID]: '' };
+      await runner.getModels();
+      await runner.flushNeedsConfiguration();
+      expect(execFiles).toEqual([validBinary, 'toolkit']);
+      expect(configNotices[configNotices.length - 1]).toBeNull();
+    } finally {
+      runner.stop();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('handles POST /schedule with deduplicated 0600 persisted alerts and fails closed on I/O errors', async () => {
+    const dataDir = await fs.mkdtemp('/tmp/opencode/companion-schedule-data-');
+    let settings: Record<string, string> = { [SETTING_DOCTOR_ALERTS_ID]: 'false' };
+    let doctorOk = false;
+    let doctorIssues = [
+      '/home/secret-user/.config/opencode/opencode.json mode is 0644',
+      '{"password":"private-value"}',
+    ];
+    let notifyDeliver = true;
+    let doctorCalls = 0;
+    const notifications: GuestNotifyRequest[] = [];
+
+    const mockExec: ExecRunner = async (file, args) => {
+      if (file === 'toolkit' && args[0] === 'doctor') {
+        doctorCalls += 1;
+        return {
+          code: doctorOk ? 0 : 1,
+          signal: null,
+          stdout: JSON.stringify({
+            ok: doctorOk,
+            issues: doctorOk ? [] : doctorIssues,
+            warnings: [],
+            info: { release_id: 'v1.3.0' },
+          }),
+          stderr: '',
+        };
+      }
+      return { code: 0, signal: null, stdout: sampleToolkitJson(null), stderr: '' };
+    };
+
+    const serviceHost = {
+      readSettings: async () => settings,
+      notify: async (input: GuestNotifyRequest) => {
+        notifications.push(input);
+        return notifyDeliver
+          ? ({ delivered: true } as const)
+          : ({ delivered: false, reason: 'extension-disabled' } as const);
+      },
+    };
+
+    const runner = new CompanionRunner({
+      execFn: mockExec,
+      dataDir,
+      now: () => 1_700_000_000_000,
+      serviceHost,
+    });
+    const server = createCompanionServer({ runner, token: 'sched-token' });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') throw new Error('expected TCP address');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const headers = { authorization: 'Bearer sched-token', 'content-type': 'application/json' };
+    const schedulePayload = (id = SCHEDULE_DOCTOR_CHECK_ID) => JSON.stringify({
+      v: SERVICE_SCHEDULE_WIRE_VERSION,
+      requestId: 'req-1',
+      id,
+      at: 1_700_000_000_000,
+    });
+
+    try {
+      // Auth, validation, and method enforcement.
+      expect((await fetch(`${baseUrl}${SERVICE_SCHEDULE_PATH}`, { method: 'POST', body: schedulePayload() })).status).toBe(401);
+      expect((await fetch(`${baseUrl}${SERVICE_SCHEDULE_PATH}`, { method: 'GET', headers })).status).toBe(405);
+      expect((await fetch(`${baseUrl}${SERVICE_SCHEDULE_PATH}`, { method: 'POST', headers, body: '{}' })).status).toBe(400);
+      expect((await fetch(`${baseUrl}${SERVICE_SCHEDULE_PATH}`, { method: 'POST', headers, body: schedulePayload('other') })).status).toBe(400);
+
+      // Disabled setting skips toolkit doctor completely.
+      const disabledRes = await fetch(`${baseUrl}${SERVICE_SCHEDULE_PATH}`, {
+        method: 'POST',
+        headers,
+        body: schedulePayload(),
+      });
+      expect(disabledRes.status).toBe(200);
+      expect(await disabledRes.json()).toEqual({ ok: true, status: 'disabled', notified: false });
+      expect(doctorCalls).toBe(0);
+      expect(notifications).toHaveLength(0);
+
+      // Enable alerts: first unhealthy drift sends sanitized notification and writes 0600 dedupe state.
+      settings = { [SETTING_DOCTOR_ALERTS_ID]: 'true' };
+      const firstRes = await fetch(`${baseUrl}${SERVICE_SCHEDULE_PATH}`, {
+        method: 'POST',
+        headers,
+        body: schedulePayload(),
+      });
+      expect(firstRes.status).toBe(200);
+      expect(await firstRes.json()).toEqual({ ok: true, status: 'notified', notified: true });
+      expect(doctorCalls).toBe(1);
+      expect(notifications).toHaveLength(1);
+      expect(guestNotifyRequestSchema.safeParse(notifications[0]).success).toBe(true);
+      expect(notifications[0].tag).toBe(DOCTOR_ALERT_NOTIFICATION_TAG);
+      expect(notifications[0].body).toContain('opencode.json mode is 0644');
+      expect(notifications[0].body).not.toContain('secret-user');
+      expect(notifications[0].body).not.toContain('private-value');
+
+      const statePath = path.join(dataDir, DEDUPE_FILENAME);
+      const st = await fs.stat(statePath);
+      expect(st.mode & 0o777).toBe(0o600);
+      const persistedRaw = await fs.readFile(statePath, 'utf8');
+      expect(persistedRaw).not.toContain('opencode.json');
+      expect(persistedRaw).not.toContain('secret-user');
+      const persisted = JSON.parse(persistedRaw) as { v: number; lastAlertHash: string | null };
+      expect(persisted.v).toBe(1);
+      expect(persisted.lastAlertHash).toMatch(/^[a-f0-9]{64}$/);
+
+      // Second trigger with identical drift is deduplicated (even across a fresh runner restart).
+      const restartedRunner = new CompanionRunner({
+        execFn: mockExec,
+        dataDir,
+        now: () => 1_700_000_086_400,
+        serviceHost,
+      });
+      expect(await restartedRunner.runScheduledDoctorCheck()).toEqual({
+        ok: true,
+        status: 'deduplicated',
+        notified: false,
+      });
+      restartedRunner.stop();
+      expect(notifications).toHaveLength(1);
+
+      // Changed drift sends a fresh notification replacing the same tag.
+      doctorIssues = ['Rendered config drifted'];
+      const changedRes = await fetch(`${baseUrl}${SERVICE_SCHEDULE_PATH}`, {
+        method: 'POST',
+        headers,
+        body: schedulePayload(),
+      });
+      expect(changedRes.status).toBe(200);
+      expect(await changedRes.json()).toEqual({ ok: true, status: 'notified', notified: true });
+      expect(notifications).toHaveLength(2);
+      expect(notifications[1].tag).toBe(DOCTOR_ALERT_NOTIFICATION_TAG);
+
+      // Recovery clears dedupe state so a later recurrence alerts again.
+      doctorOk = true;
+      const healthyRes = await fetch(`${baseUrl}${SERVICE_SCHEDULE_PATH}`, {
+        method: 'POST',
+        headers,
+        body: schedulePayload(),
+      });
+      expect(healthyRes.status).toBe(200);
+      expect(await healthyRes.json()).toEqual({ ok: true, status: 'healthy', notified: false });
+      const clearedState = JSON.parse(await fs.readFile(statePath, 'utf8')) as { lastAlertHash: string | null };
+      expect(clearedState.lastAlertHash).toBeNull();
+
+      // Muted extension notification rolls back dedupe state so unmuting delivers later.
+      doctorOk = false;
+      notifyDeliver = false;
+      const mutedRes = await fetch(`${baseUrl}${SERVICE_SCHEDULE_PATH}`, {
+        method: 'POST',
+        headers,
+        body: schedulePayload(),
+      });
+      expect(mutedRes.status).toBe(200);
+      expect(await mutedRes.json()).toEqual({ ok: true, status: 'muted', notified: false });
+      expect(notifications).toHaveLength(3);
+
+      notifyDeliver = true;
+      const unmutedRes = await fetch(`${baseUrl}${SERVICE_SCHEDULE_PATH}`, {
+        method: 'POST',
+        headers,
+        body: schedulePayload(),
+      });
+      expect(unmutedRes.status).toBe(200);
+      expect(await unmutedRes.json()).toEqual({ ok: true, status: 'notified', notified: true });
+      expect(notifications).toHaveLength(4);
+
+      // Fail-closed on corrupt dedupe file: no notification sent, HTTP 500 returned.
+      await fs.writeFile(statePath, '{corrupt json', { mode: 0o600 });
+      const corruptRes = await fetch(`${baseUrl}${SERVICE_SCHEDULE_PATH}`, {
+        method: 'POST',
+        headers,
+        body: schedulePayload(),
+      });
+      expect(corruptRes.status).toBe(500);
+      expect(await corruptRes.json()).toEqual({ ok: false, status: 'dedupe-io-error', notified: false });
+      expect(notifications).toHaveLength(4);
+
+      // Fail-closed on symlink at dedupe path.
+      const decoy = path.join(dataDir, 'decoy.json');
+      await fs.writeFile(decoy, JSON.stringify({ v: 1, lastAlertHash: null, updatedAt: null }), { mode: 0o600 });
+      await fs.unlink(statePath);
+      await fs.symlink(decoy, statePath);
+      const symlinkRes = await fetch(`${baseUrl}${SERVICE_SCHEDULE_PATH}`, {
+        method: 'POST',
+        headers,
+        body: schedulePayload(),
+      });
+      expect(symlinkRes.status).toBe(500);
+      expect(notifications).toHaveLength(4);
+      await fs.unlink(statePath);
+
+      // Fail-closed when OPENCHAMBER_SERVICE_DATA_DIR is absent.
+      const noDataDirRunner = new CompanionRunner({ execFn: mockExec, serviceHost });
+      expect(await noDataDirRunner.runScheduledDoctorCheck()).toEqual({
+        ok: false,
+        status: 'dedupe-io-error',
+        notified: false,
+      });
+      noDataDirRunner.stop();
+      expect(notifications).toHaveLength(4);
+
+      // Fail-closed when data dir is read-only (unwritable).
+      const roDir = await fs.mkdtemp('/tmp/opencode/companion-ro-data-');
+      try {
+        await fs.chmod(roDir, 0o500);
+        const roRunner = new CompanionRunner({ execFn: mockExec, dataDir: roDir, serviceHost });
+        const roResult = await roRunner.runScheduledDoctorCheck();
+        roRunner.stop();
+        expect(roResult).toEqual({ ok: false, status: 'dedupe-io-error', notified: false });
+        expect(notifications).toHaveLength(4);
+      } finally {
+        await fs.chmod(roDir, 0o700).catch(() => undefined);
+        await fs.rm(roDir, { recursive: true, force: true });
+      }
+    } finally {
+      runner.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('buildDoctorAlertNotification produces bounded, sanitized payloads', () => {
+    const payload = buildDoctorAlertNotification({
+      ok: false,
+      issues: [
+        '/home/alice/.config/opencode/opencode.json drifted',
+        '{"apiKey":"top-secret"}',
+        'Issue 3',
+        'Issue 4',
+      ],
+      warnings: [],
+      info: {},
+    });
+    expect(guestNotifyRequestSchema.safeParse(payload).success).toBe(true);
+    expect(payload.tag).toBe(DOCTOR_ALERT_NOTIFICATION_TAG);
+    expect(payload.title).toBe('Doctor found 4 configuration issues');
+    expect(payload.body).toContain('opencode.json drifted');
+    expect(payload.body).toContain('Sensitive detail redacted');
+    expect(payload.body).toContain('+1 more');
+    expect(payload.body).not.toContain('alice');
+    expect(payload.body).not.toContain('top-secret');
   });
 });
