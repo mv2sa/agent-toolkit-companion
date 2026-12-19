@@ -1,7 +1,10 @@
 import { execFile, type ChildProcess } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
+import type { GuestStatusView, ServiceHost } from '@openchamber/sdk';
 import {
+  buildStatusView,
+  containsSensitiveText,
   isValidBaseModel,
   isValidModelRef,
   isValidTarget,
@@ -15,7 +18,23 @@ import {
 export const TOOLKIT_TIMEOUT_MS = 15_000;
 export const CATALOG_TIMEOUT_MS = 30_000;
 export const CATALOG_TTL_MS = 5 * 60 * 1000;
+export const STATUS_TTL_MS = 30_000;
+export const STATUS_ERROR_TTL_MS = 5_000;
+export const TOOLKIT_MISSING_CONFIG_MESSAGE =
+  "Install mv2sa/agent-toolkit and make 'toolkit' available on PATH.";
 const MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+
+export type CompanionServiceHost = Pick<ServiceHost, 'needsConfiguration'>;
+
+export class ToolkitCliError extends Error {
+  readonly enoent: boolean;
+
+  constructor(message: string, options: { enoent?: boolean } = {}) {
+    super(message);
+    this.name = 'ToolkitCliError';
+    this.enoent = Boolean(options.enoent);
+  }
+}
 
 // Strict allowlist: never forward OPENCHAMBER_SERVICE_TOKEN or host secrets to child CLIs.
 const ALLOWED_ENV_KEYS = [
@@ -84,7 +103,7 @@ export function sanitizeCliError(binary: string, result: ExecResult): string {
     .replace(ANSI_RE, '')
     .split(/\r?\n/)
     .map((l) => l.trim())
-    .find((l) => l.length > 0 && !/bearer|token|secret|password|key=/i.test(l));
+    .find((l) => l.length > 0 && !containsSensitiveText(l));
   if (firstLine && firstLine.length <= 220) return firstLine;
   return `'${binary}' exited with code ${result.code ?? 'unknown'}.`;
 }
@@ -94,21 +113,91 @@ export class CompanionRunner {
   private readonly now: () => number;
   private readonly children = new Set<ChildProcess>();
   private readonly execFn: ExecRunner;
+  private readonly serviceHost: CompanionServiceHost | undefined;
   private mutationTail: Promise<void> = Promise.resolve();
   private catalogModels: string[] = [];
   private catalogFetchedAt: number | null = null;
   private catalogError: string | null = null;
   private catalogInflight: Promise<CatalogSnapshot> | null = null;
+  private statusCache: { view: GuestStatusView; ok: boolean; fetchedAt: number } | null = null;
+  private statusInflight: Promise<GuestStatusView> | null = null;
+  private statusGen = 0;
+  private needsConfigCommitted: string | null | undefined = undefined;
+  private needsConfigTarget: string | null | undefined = undefined;
+  private needsConfigLoop: Promise<void> | null = null;
   private stopped = false;
 
   constructor(options: {
     env?: NodeJS.ProcessEnv;
     now?: () => number;
     execFn?: ExecRunner;
+    serviceHost?: CompanionServiceHost;
   } = {}) {
     this.env = buildChildEnv(options.env ?? process.env);
     this.now = options.now ?? Date.now;
     this.execFn = options.execFn ?? this.defaultExec;
+    this.serviceHost = options.serviceHost;
+  }
+
+  private scheduleNeedsConfiguration(message: string | null): void {
+    if (!this.serviceHost || this.stopped) return;
+    if (this.needsConfigLoop !== null) {
+      if (this.needsConfigTarget === message) return;
+      this.needsConfigTarget = message;
+      return;
+    }
+    if (this.needsConfigTarget === undefined && this.needsConfigCommitted === message) {
+      return;
+    }
+    this.needsConfigTarget = message;
+    this.needsConfigLoop = (async () => {
+      try {
+        while (!this.stopped && this.needsConfigTarget !== undefined) {
+          const next = this.needsConfigTarget;
+          if (next === this.needsConfigCommitted) {
+            this.needsConfigTarget = undefined;
+            break;
+          }
+          try {
+            await this.serviceHost!.needsConfiguration(next);
+            this.needsConfigCommitted = next;
+            if (this.needsConfigTarget === next) {
+              this.needsConfigTarget = undefined;
+            }
+          } catch {
+            // Fail-safe when host IPC is unavailable; keep processing if a newer target superseded `next`.
+            if (this.needsConfigTarget === next) {
+              this.needsConfigTarget = undefined;
+              break;
+            }
+          }
+        }
+      } finally {
+        this.needsConfigLoop = null;
+        if (!this.stopped && this.needsConfigTarget !== undefined && this.needsConfigTarget !== this.needsConfigCommitted) {
+          const pending = this.needsConfigTarget;
+          this.needsConfigTarget = undefined;
+          this.scheduleNeedsConfiguration(pending);
+        }
+      }
+    })();
+  }
+
+  /** Wait for any in-flight background needsConfiguration IPC to settle. */
+  async flushNeedsConfiguration(): Promise<void> {
+    while (this.needsConfigLoop) {
+      await this.needsConfigLoop;
+    }
+  }
+
+  private updateStatusCacheIfCurrent(gen: number, toolkit: ToolkitModelsState, doctor: ToolkitDoctorState): void {
+    if (this.statusGen !== gen) return;
+    this.statusCache = {
+      view: buildStatusView({ toolkit, doctor }),
+      ok: true,
+      fetchedAt: this.now(),
+    };
+    this.statusInflight = null;
   }
 
   private defaultExec: ExecRunner = (file, args, options) => new Promise((resolve) => {
@@ -154,13 +243,19 @@ export class CompanionRunner {
   private async runToolkitJson(args: readonly string[], allowNonZeroJson = false): Promise<unknown> {
     const res = await this.execFn('toolkit', args, { timeoutMs: TOOLKIT_TIMEOUT_MS, env: this.env });
     if (res.code === 0 || (allowNonZeroJson && res.stdout.trim().startsWith('{'))) {
+      let parsed: unknown;
       try {
-        return JSON.parse(res.stdout);
+        parsed = JSON.parse(res.stdout);
       } catch {
-        throw new Error(`Invalid JSON output from 'toolkit ${args[0] ?? ''}'.`);
+        throw new ToolkitCliError(`Invalid JSON output from 'toolkit ${args[0] ?? ''}'.`);
       }
+      this.scheduleNeedsConfiguration(null);
+      return parsed;
     }
-    throw new Error(sanitizeCliError('toolkit', res));
+    if (res.enoent) {
+      this.scheduleNeedsConfiguration(TOOLKIT_MISSING_CONFIG_MESSAGE);
+    }
+    throw new ToolkitCliError(sanitizeCliError('toolkit', res), { enoent: res.enoent });
   }
 
   async getModels(): Promise<ToolkitModelsState> {
@@ -195,7 +290,9 @@ export class CompanionRunner {
       const args = model === null ? ['model', 'clear', target] : ['model', 'set', target, model];
       const raw = await this.runToolkitJson(args);
       const toolkit = parseToolkitModelsState(raw);
+      const gen = ++this.statusGen;
       const doctor = await this.getDoctor();
+      this.updateStatusCacheIfCurrent(gen, toolkit, doctor);
       return { toolkit, doctor, changed: { target, model } };
     } finally {
       release();
@@ -245,18 +342,56 @@ export class CompanionRunner {
     return job;
   }
 
-  async getState(): Promise<{
+  async getState(options: { eagerCatalog?: boolean } = {}): Promise<{
     toolkit: ToolkitModelsState;
     doctor: ToolkitDoctorState;
     catalog: CatalogSnapshot;
   }> {
+    const gen = ++this.statusGen;
     const [toolkit, doctor] = await Promise.all([this.getModels(), this.getDoctor()]);
+    this.updateStatusCacheIfCurrent(gen, toolkit, doctor);
     const currentCatalog = this.getCatalogSnapshot();
-    if (currentCatalog.stale && !currentCatalog.loading) {
-      // Kick off catalog refresh in the background so initial page load stays fast.
+    if (options.eagerCatalog !== false && currentCatalog.stale && !currentCatalog.loading) {
+      // Kick off catalog refresh in the background when the host relies on the fallback picker.
       void this.refreshCatalog(false);
     }
     return { toolkit, doctor, catalog: this.getCatalogSnapshot() };
+  }
+
+  getStatusView(force = false): Promise<GuestStatusView> {
+    if (!force && this.statusCache) {
+      const ttl = this.statusCache.ok ? STATUS_TTL_MS : STATUS_ERROR_TTL_MS;
+      if ((this.now() - this.statusCache.fetchedAt) <= ttl) {
+        return Promise.resolve(this.statusCache.view);
+      }
+    }
+    if (!force && this.statusInflight) return this.statusInflight;
+
+    const gen = ++this.statusGen;
+    const job = (async (): Promise<GuestStatusView> => {
+      let view: GuestStatusView;
+      let ok = false;
+      try {
+        const [toolkit, doctor] = await Promise.all([this.getModels(), this.getDoctor()]);
+        view = buildStatusView({ toolkit, doctor });
+        ok = true;
+      } catch (err) {
+        const enoent = err instanceof ToolkitCliError ? err.enoent : false;
+        const message = err instanceof Error ? err.message : 'Toolkit companion service error.';
+        view = buildStatusView({ error: { message, enoent } });
+      }
+      if (this.statusGen === gen) {
+        this.statusCache = { view, ok, fetchedAt: this.now() };
+      }
+      return view;
+    })().finally(() => {
+      if (this.statusInflight === job) {
+        this.statusInflight = null;
+      }
+    });
+
+    this.statusInflight = job;
+    return job;
   }
 
   stop(): void {

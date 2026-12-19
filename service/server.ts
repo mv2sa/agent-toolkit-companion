@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { isValidModelRef, isValidTarget } from '../contract.ts';
+import { isValidModelRef, isValidTarget, STATUS_RECHECK_CONTROL_ID } from '../contract.ts';
 import type { CompanionRunner } from './runner.ts';
 
 const MAX_BODY_BYTES = 8 * 1024;
@@ -97,8 +97,36 @@ export function createCompanionServer(options: {
       }
 
       if (req.method === 'GET' && url.pathname === '/state') {
-        const state = await runner.getState();
+        const eagerCatalog = url.searchParams.get('catalog') !== 'lazy';
+        const state = await runner.getState({ eagerCatalog });
         sendJson(res, 200, state);
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/status') {
+        const force = url.searchParams.get('refresh') === '1';
+        const view = await runner.getStatusView(force);
+        sendJson(res, 200, view);
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/status') {
+        const body = await readJsonBody(req);
+        const keys = Object.keys(body);
+        if (keys.some((k) => k !== 'id' && k !== 'value')) {
+          sendJson(res, 400, { error: 'unexpected fields in request body', message: 'Unexpected fields in status action.' });
+          return;
+        }
+        if (body.value !== undefined && typeof body.value !== 'string') {
+          sendJson(res, 400, { error: 'invalid status action value', message: 'Invalid status action value.' });
+          return;
+        }
+        if (body.id !== STATUS_RECHECK_CONTROL_ID) {
+          sendJson(res, 400, { error: 'unknown status action', message: 'Unknown status action.' });
+          return;
+        }
+        const view = await runner.getStatusView(true);
+        sendJson(res, 200, view);
         return;
       }
 
@@ -131,7 +159,13 @@ export function createCompanionServer(options: {
         return;
       }
 
-      if (url.pathname === '/health' || url.pathname === '/state' || url.pathname === '/catalog' || url.pathname === '/model') {
+      if (
+        url.pathname === '/health' ||
+        url.pathname === '/state' ||
+        url.pathname === '/status' ||
+        url.pathname === '/catalog' ||
+        url.pathname === '/model'
+      ) {
         sendJson(res, 405, { error: 'method not allowed' });
         return;
       }

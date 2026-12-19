@@ -1,3 +1,236 @@
+// node_modules/@openchamber/sdk/dist/scrollbar-style.js
+var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
+var GUEST_SCROLLBAR_CSS = `
+:root {
+  /* Quiet at rest like the app's own thumbs; hover gives a clear grab target. */
+  --oc-scrollbar-thumb: color-mix(in srgb, var(--oc-muted, currentColor) 18%, transparent);
+  --oc-scrollbar-thumb-hover: color-mix(in srgb, var(--oc-muted, currentColor) 36%, transparent);
+  scrollbar-gutter: stable;
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+:hover, [${GUEST_SCROLLING_ATTRIBUTE}] {
+  scrollbar-color: var(--oc-scrollbar-thumb) transparent;
+}
+/* Chromium's standard scrollbar properties otherwise override its pseudo-elements. */
+@supports selector(::-webkit-scrollbar) {
+  *, :hover, [${GUEST_SCROLLING_ATTRIBUTE}] { scrollbar-width: auto; scrollbar-color: auto; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; background: transparent; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: transparent;
+    border-radius: 999px;
+    min-width: 24px;
+    min-height: 24px;
+  }
+  :hover::-webkit-scrollbar-thumb, [${GUEST_SCROLLING_ATTRIBUTE}]::-webkit-scrollbar-thumb { background: var(--oc-scrollbar-thumb); }
+  ::-webkit-scrollbar-thumb:hover { background: var(--oc-scrollbar-thumb-hover); }
+  ::-webkit-scrollbar-corner { background: transparent; }
+  ::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
+}
+@media (forced-colors: active) {
+  *, :hover, [${GUEST_SCROLLING_ATTRIBUTE}] { scrollbar-color: auto; }
+  ::-webkit-scrollbar-thumb, ::-webkit-scrollbar-thumb:hover { background: CanvasText; }
+}
+`;
+function installGuestScrollbarActivity(doc) {
+  const root = doc.documentElement;
+  if (root.hasAttribute("data-oc-scrollbar-activity"))
+    return;
+  root.setAttribute("data-oc-scrollbar-activity", "");
+  const timers = new WeakMap;
+  doc.addEventListener("scroll", (event) => {
+    const target = event.target === doc ? root : event.target;
+    if (!(target instanceof Element))
+      return;
+    if (!target.hasAttribute("data-oc-scrolling"))
+      target.setAttribute("data-oc-scrolling", "");
+    const pending = timers.get(target);
+    if (pending !== undefined)
+      clearTimeout(pending);
+    timers.set(target, setTimeout(() => {
+      timers.delete(target);
+      target.removeAttribute("data-oc-scrolling");
+    }, 1000));
+  }, { capture: true, passive: true });
+}
+var GUEST_SCROLLBAR_SCRIPT = `(${installGuestScrollbarActivity.toString()})(document);`;
+// node_modules/@openchamber/sdk/dist/manifest.js
+var GUEST_PROVIDER_LOGO_BYTES_MAX = 1024 * 1024;
+var TRACKER_URL_TOKENS = ["{id}", "{segment}", "{segments+}"];
+var TRACKER_URL_TOKEN_SET = new Set(TRACKER_URL_TOKENS);
+// node_modules/@openchamber/sdk/dist/session-events.js
+var GUEST_SESSION_EVENT_TYPES = [
+  "turn-finished",
+  "turn-failed",
+  "permission-asked",
+  "question-asked",
+  "turn-started",
+  "session-created",
+  "session-archived",
+  "session-deleted"
+];
+var SESSION_EVENTS_IDLE_MS = 10 * 60000;
+var EVENT_TYPES = new Set(GUEST_SESSION_EVENT_TYPES);
+// node_modules/@openchamber/sdk/dist/service-host.js
+var SERVICE_HOST_PATH = "/service/call";
+var OPENCHAMBER_HOST_CALLBACK_URL_ENV = "OPENCHAMBER_HOST_CALLBACK_URL";
+var SERVICE_HOST_TIMEOUT_MS = 30000;
+var SERVICE_SCHEDULE_IDLE_MS = 10 * 60000;
+var MENTIONS_IDLE_MS = 10 * 60000;
+class ServiceHostError extends Error {
+  code;
+  status;
+  constructor(message, code, status) {
+    super(message);
+    this.name = "ServiceHostError";
+    this.code = code;
+    this.status = status;
+  }
+}
+var createServiceHost = ({ env }) => {
+  const call = async (method, input) => {
+    const base = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV];
+    const token = env.OPENCHAMBER_SERVICE_TOKEN;
+    if (!base || !token)
+      throw new ServiceHostError("This service was not started by OpenChamber.", "HOST_UNAVAILABLE", 0);
+    let response;
+    try {
+      response = await fetch(`${base.replace(/\/+$/, "")}${SERVICE_HOST_PATH}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ method, input }),
+        signal: AbortSignal.timeout(SERVICE_HOST_TIMEOUT_MS)
+      });
+    } catch {
+      throw new ServiceHostError("OpenChamber did not answer.", "HOST_UNAVAILABLE", 0);
+    }
+    const body = await response.json().catch(() => null);
+    if (response.ok && body?.result !== undefined)
+      return body.result;
+    throw new ServiceHostError(body?.error?.message ?? `OpenChamber answered HTTP ${response.status}.`, body?.error?.code ?? "HOST_UNAVAILABLE", response.status);
+  };
+  return {
+    sessions: {
+      start: (input) => call("sessions.start", input),
+      send: (sessionId, prompt) => call("sessions.send", { sessionId, prompt }),
+      retry: (sessionId) => call("sessions.retry", { sessionId }),
+      status: (sessionId) => call("sessions.status", { sessionId }),
+      lastReply: (sessionId) => call("sessions.lastReply", { sessionId }),
+      stop: (sessionId) => call("sessions.stop", { sessionId }),
+      answerPermission: (sessionId, requestId, answer) => call("sessions.answerPermission", { sessionId, requestId, ...answer }),
+      answerForm: (sessionId, formId, values, message) => call("sessions.answerForm", { sessionId, formId, values, ...message === undefined ? {} : { message } })
+    },
+    setInstructions: (directory, text) => call("instructions.set", { directory, text }),
+    emit: (topic, data) => call("panels.emit", { topic, data }),
+    readSettings: () => call("settings.read", {}).then(({ settings }) => settings),
+    readLocale: () => call("locale.read", {}).then(({ locale }) => locale),
+    opencodePlugin: {
+      getOptions: () => call("opencodePlugin.getOptions", {}),
+      setOptions: (options, update) => {
+        const input = { options };
+        if (update?.unset !== undefined)
+          input.unset = update.unset;
+        if (update?.replace !== undefined)
+          input.replace = update.replace;
+        return call("opencodePlugin.setOptions", input);
+      }
+    },
+    needsConfiguration: (message) => call("status.set", { needsConfiguration: message }),
+    setMark: (target, mark) => call("marks.set", { target, mark }),
+    notify: (input) => call("notifications.send", input),
+    providerAccounts: {
+      list: () => call("providerAccounts.list", {}).then(({ providers }) => providers),
+      activate: (input) => call("providerAccounts.activate", input)
+    }
+  };
+};
+// node_modules/@openchamber/sdk/dist/file-editor.js
+var patternExpressions = new Map;
+// node_modules/@openchamber/sdk/dist/opencode-plugin.js
+var RESERVED_OPTION_KEYS = new Set(["prototype", "constructor"]);
+// node_modules/@openchamber/sdk/dist/contract.js
+var GUEST_FILE_STAT_KINDS = ["file", "directory", "other", "missing"];
+var GUEST_GENERATE_LATE_KEEP_MS = 60 * 60000;
+var HOST_REQUEST_ERROR_CODES = [
+  "HOST_UNAVAILABLE",
+  "HOST_TIMEOUT",
+  "HOST_REJECTED",
+  "DISCONNECTED",
+  "DISABLED",
+  "BAD_PATH",
+  "NO_INTEGRATION",
+  "NO_SERVICE",
+  "SERVICE_FAILED",
+  "REQUEST_FAILED",
+  "RESPONSE_TOO_LARGE",
+  "NO_SESSION",
+  "SESSION_BUSY",
+  "NOT_GRANTED",
+  "NO_DIRECTORY",
+  "NOT_FOUND",
+  "FILE_TOO_LARGE",
+  "DENIED",
+  "NO_MODEL",
+  "MODEL_FAILED",
+  "TOO_MANY_NOTIFICATIONS",
+  "UNSUPPORTED"
+];
+var SERVICE_STATUS_VALUES = ["stopped", "starting", "ready", "failed"];
+var hostRequestErrorCodeSet = new Set(HOST_REQUEST_ERROR_CODES);
+var serviceStatusSet = new Set(SERVICE_STATUS_VALUES);
+var fileStatKindSet = new Set(GUEST_FILE_STAT_KINDS);
+var HOST_PUSH_TYPES = new Set([
+  "workspace",
+  "shells",
+  "knowledge",
+  "workflow-runs",
+  "ready",
+  "directory",
+  "session",
+  "connection",
+  "settings",
+  "opencode-plugin-options",
+  "session-lifecycle",
+  "item",
+  "resolve",
+  "action",
+  "service-event",
+  "status-control-event",
+  "popover-closed",
+  "file-open",
+  "file-snapshot",
+  "file-saved",
+  "generate-late",
+  "microphone-audio",
+  "microphone-ended"
+]);
+// node_modules/@openchamber/sdk/dist/service-providers.js
+var BROWSER_CONTROL_ACTIONS = [
+  "browser.open",
+  "browser.snapshot",
+  "browser.click",
+  "browser.type",
+  "browser.select",
+  "browser.scroll",
+  "browser.back",
+  "browser.forward",
+  "browser.inspect",
+  "browser.capture",
+  "browser.resize",
+  "browser.close"
+];
+var BROWSER_PROVIDER_IDLE_MS = 10 * 60000;
+var CONTROL_ACTIONS = new Set(BROWSER_CONTROL_ACTIONS);
+var SOURCE_CONTROL_PROVIDER_IDLE_MS = 10 * 60000;
+var NOTIFICATIONS_PROVIDER_IDLE_MS = 10 * 60000;
+var TRACKER_PROVIDER_IDLE_MS = 10 * 60000;
+var QUOTA_PROVIDER_IDLE_MS = 10 * 60000;
+// node_modules/@openchamber/sdk/dist/service-surface.js
+var SURFACE_CONTROLLERS = ["none", "agent", "user"];
+var CONTROLLERS = new Set(SURFACE_CONTROLLERS);
 // service/runner.ts
 import { execFile } from "node:child_process";
 import os from "node:os";
@@ -5,6 +238,27 @@ import path from "node:path";
 
 // contract.ts
 var EXPECTED_MODEL_SCHEMA_VERSION = 1;
+var STATUS_SUMMARY_MAX = 60;
+var STATUS_RECHECK_CONTROL_ID = "recheck";
+var STATUS_VALUE_MAX = 80;
+var STATUS_NOTE_MAX = 300;
+var STATUS_ISSUES_DISPLAY_MAX = 4;
+var STATUS_WARNINGS_DISPLAY_MAX = 3;
+var ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][AB012]/g;
+var RELEASE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+var SECRET_PATTERN_RE = new RegExp([
+  String.raw`\bbearer\s+\S+`,
+  String.raw`\bbasic\s+[A-Za-z0-9+/=]{8,}`,
+  String.raw`["'\x60]?\b(?:api[_-]?key|apikey|access[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?key|secret|token|password|passwd|pwd|authorization|auth[_-]?header|credential|cookie|x-api-key|session[_-]?id)\b["'\x60]?\s*[:=]\s*["'\x60]?[^\s,"'\x60}\]]+`,
+  String.raw`\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,})\b`,
+  String.raw`-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----`,
+  String.raw`[a-z][a-z0-9+.-]*:\/\/[^/\s@]+:[^/\s@]+@`
+].join("|"), "i");
+var FILE_URL_RE = /\bfile:\/\/[^\s'"`)\]}]+/gi;
+var UNC_PATH_RE = /(^|[\s'"`(\[{:=])\\\\[^\s'"`)\]}]+/g;
+var WINDOWS_PATH_RE = /(^|[\s'"`(\[{:=])[A-Za-z]:[\\/][^\s'"`)\]}]+/g;
+var UNIX_PATH_RE = /(^|[\s'"`(\[{:=])(?:~\/[A-Za-z0-9._~+-]+(?:\/[A-Za-z0-9._~+-]+)*|\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._~+-]+)+\/?)/g;
+var AMBIGUOUS_PATH_RE = /(?:\bfile:|(?:^|[\s'"`(\[{:=\\/])\.\.(?:[\\/]|$)|\\|[A-Za-z]:[\\/]|(?:^|[\s'"`(\[{:=])(?:~\/|\/[A-Za-z0-9._-]+))/i;
 var TARGET_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 var MODEL_REF_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/[A-Za-z0-9.~_:@/+-]{1,160}(?:#[A-Za-z0-9._-]{1,64})?$/;
 var BASE_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/[A-Za-z0-9.~_:@/+-]{1,160}$/;
@@ -77,12 +331,241 @@ function parseToolkitDoctorState(raw) {
     }
   };
 }
+function clampText(text, maxLen) {
+  if (text.length <= maxLen)
+    return text;
+  if (maxLen <= 1)
+    return text.slice(0, maxLen);
+  return `${text.slice(0, maxLen - 1).trimEnd()}…`;
+}
+function basenameOf(rawPath) {
+  const withoutQuery = rawPath.split(/[?#]/, 1)[0] ?? rawPath;
+  const trimmed = withoutQuery.replace(/[\\/]+$/, "");
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  const base = parts[parts.length - 1] ?? "";
+  if (!base || base === "~" || base === "." || base === "..")
+    return "path";
+  return base;
+}
+function containsSensitiveText(raw) {
+  const stripped = raw.replace(ANSI_ESCAPE_RE, "");
+  return SECRET_PATTERN_RE.test(stripped);
+}
+function sanitizeReleaseId(raw, maxLen = STATUS_VALUE_MAX) {
+  if (typeof raw !== "string")
+    return null;
+  const clean = raw.replace(ANSI_ESCAPE_RE, "").trim();
+  if (!clean || clean.includes("..") || !RELEASE_ID_RE.test(clean) || containsSensitiveText(clean)) {
+    return null;
+  }
+  return clampText(clean, maxLen);
+}
+function sanitizeStatusText(raw, maxLen = STATUS_NOTE_MAX) {
+  const stripped = raw.replace(ANSI_ESCAPE_RE, "").replace(/\s+/g, " ").trim();
+  if (!stripped)
+    return "Toolkit status notice.";
+  if (containsSensitiveText(stripped)) {
+    return clampText("Sensitive detail redacted; run toolkit doctor locally.", maxLen);
+  }
+  const withoutFileUrls = stripped.replace(FILE_URL_RE, (match) => basenameOf(match.slice("file://".length)));
+  const withoutUnc = withoutFileUrls.replace(UNC_PATH_RE, (match, prefix) => {
+    const pathPart = match.slice(prefix.length);
+    return `${prefix}${basenameOf(pathPart)}`;
+  });
+  const withoutWin = withoutUnc.replace(WINDOWS_PATH_RE, (match, prefix) => {
+    const pathPart = match.slice(prefix.length);
+    return `${prefix}${basenameOf(pathPart)}`;
+  });
+  const withoutUnix = withoutWin.replace(UNIX_PATH_RE, (match, prefix) => {
+    const pathPart = match.slice(prefix.length);
+    return `${prefix}${basenameOf(pathPart)}`;
+  });
+  const clean = withoutUnix.replace(/\s+/g, " ").trim();
+  if (!clean)
+    return "Toolkit status notice.";
+  if (AMBIGUOUS_PATH_RE.test(clean)) {
+    return clampText("Toolkit diagnostic detail omitted; run toolkit doctor locally.", maxLen);
+  }
+  return clampText(clean, maxLen);
+}
+function countActiveModelOverrides(toolkit) {
+  const defaultOverride = toolkit.default_model !== null;
+  const specialistOverrides = toolkit.agents.filter((agent) => agent.model !== null).length;
+  return {
+    total: (defaultOverride ? 1 : 0) + specialistOverrides,
+    defaultOverride,
+    specialistOverrides,
+    specialistTotal: toolkit.agents.length
+  };
+}
+function buildStatusSummary(input) {
+  if (input.error) {
+    return clampText(input.error.enoent ? "Toolkit CLI not found" : "Toolkit unavailable", STATUS_SUMMARY_MAX);
+  }
+  const doctor = input.doctor;
+  if (!doctor)
+    return "Toolkit status unknown";
+  if (!doctor.ok) {
+    const count = doctor.issues.length;
+    return clampText(count > 0 ? `${count} doctor issue${count === 1 ? "" : "s"}` : "Doctor unhealthy", STATUS_SUMMARY_MAX);
+  }
+  if (doctor.warnings.length > 0) {
+    const count = doctor.warnings.length;
+    return clampText(`${count} doctor warning${count === 1 ? "" : "s"}`, STATUS_SUMMARY_MAX);
+  }
+  const release = sanitizeReleaseId(input.releaseId, STATUS_SUMMARY_MAX);
+  if (!release)
+    return "Healthy";
+  const suffix = " · Healthy";
+  if (release.length + suffix.length <= STATUS_SUMMARY_MAX) {
+    return `${release}${suffix}`;
+  }
+  return `${clampText(release, STATUS_SUMMARY_MAX - suffix.length)}${suffix}`;
+}
+function buildStatusView(input) {
+  const controls = [
+    { kind: "button", id: STATUS_RECHECK_CONTROL_ID, label: "Recheck" }
+  ];
+  if (input.error || !input.toolkit || !input.doctor) {
+    const enoent = Boolean(input.error?.enoent);
+    const noteText = enoent ? "Could not find 'toolkit' on PATH. Install mv2sa/agent-toolkit and expose bin/toolkit on PATH." : sanitizeStatusText(input.error?.message ?? "Toolkit companion service is unavailable.", STATUS_NOTE_MAX);
+    return {
+      rows: [
+        {
+          kind: "line",
+          id: "health",
+          label: "Doctor",
+          dot: "error",
+          badge: { label: enoent ? "Not found" : "Unavailable", tone: "error" }
+        },
+        {
+          kind: "note",
+          id: "status-error",
+          text: noteText,
+          tone: "error"
+        }
+      ],
+      controls,
+      summary: buildStatusSummary({ error: input.error ?? { message: noteText } })
+    };
+  }
+  const { toolkit, doctor } = input;
+  const rawRelease = toolkit.release_id ?? doctor.info.release_id ?? null;
+  const releaseValue = sanitizeReleaseId(rawRelease, STATUS_VALUE_MAX);
+  const overrides = countActiveModelOverrides(toolkit);
+  let healthRow;
+  if (!doctor.ok) {
+    const count = doctor.issues.length;
+    healthRow = {
+      kind: "line",
+      id: "health",
+      label: "Doctor",
+      dot: "error",
+      badge: {
+        label: count > 0 ? `${count} issue${count === 1 ? "" : "s"}` : "Unhealthy",
+        tone: "error"
+      }
+    };
+  } else if (doctor.warnings.length > 0) {
+    const count = doctor.warnings.length;
+    healthRow = {
+      kind: "line",
+      id: "health",
+      label: "Doctor",
+      dot: "warning",
+      badge: {
+        label: `${count} warning${count === 1 ? "" : "s"}`,
+        tone: "warning"
+      }
+    };
+  } else {
+    healthRow = {
+      kind: "line",
+      id: "health",
+      label: "Doctor",
+      dot: "success",
+      badge: { label: "Healthy", tone: "success" }
+    };
+  }
+  let overrideTooltip;
+  if (overrides.total === 0) {
+    overrideTooltip = "All targets inherit the active session model";
+  } else if (overrides.defaultOverride && overrides.specialistOverrides === 0) {
+    overrideTooltip = "Default session model";
+  } else if (!overrides.defaultOverride) {
+    overrideTooltip = `${overrides.specialistOverrides} of ${overrides.specialistTotal} specialist${overrides.specialistTotal === 1 ? "" : "s"}`;
+  } else {
+    overrideTooltip = `Default model and ${overrides.specialistOverrides} of ${overrides.specialistTotal} specialist${overrides.specialistTotal === 1 ? "" : "s"}`;
+  }
+  const rows = [
+    healthRow,
+    {
+      kind: "line",
+      id: "release",
+      label: "Release",
+      value: releaseValue ?? "Not installed",
+      ...releaseValue ? {} : { valueTone: "muted" }
+    },
+    {
+      kind: "line",
+      id: "overrides",
+      label: "Model overrides",
+      value: `${overrides.total} active`,
+      valueTone: overrides.total > 0 ? "info" : "muted",
+      tooltip: clampText(overrideTooltip, 200)
+    }
+  ];
+  const displayedIssues = doctor.issues.slice(0, STATUS_ISSUES_DISPLAY_MAX);
+  for (let index = 0;index < displayedIssues.length; index += 1) {
+    rows.push({
+      kind: "note",
+      id: `issue-${index + 1}`,
+      text: sanitizeStatusText(displayedIssues[index], STATUS_NOTE_MAX),
+      tone: "error"
+    });
+  }
+  const displayedWarnings = doctor.warnings.slice(0, STATUS_WARNINGS_DISPLAY_MAX);
+  for (let index = 0;index < displayedWarnings.length; index += 1) {
+    rows.push({
+      kind: "note",
+      id: `warning-${index + 1}`,
+      text: sanitizeStatusText(displayedWarnings[index], STATUS_NOTE_MAX),
+      tone: "warning"
+    });
+  }
+  const hiddenCount = doctor.issues.length - displayedIssues.length + (doctor.warnings.length - displayedWarnings.length);
+  if (hiddenCount > 0) {
+    rows.push({
+      kind: "note",
+      id: "more-notes",
+      text: `+${hiddenCount} more item${hiddenCount === 1 ? "" : "s"}; open Agent Toolkit for full doctor details.`,
+      tone: "muted"
+    });
+  }
+  return {
+    rows,
+    controls,
+    summary: buildStatusSummary({ releaseId: rawRelease, doctor })
+  };
+}
 
 // service/runner.ts
 var TOOLKIT_TIMEOUT_MS = 15000;
 var CATALOG_TIMEOUT_MS = 30000;
 var CATALOG_TTL_MS = 5 * 60 * 1000;
+var STATUS_TTL_MS = 30000;
+var STATUS_ERROR_TTL_MS = 5000;
+var TOOLKIT_MISSING_CONFIG_MESSAGE = "Install mv2sa/agent-toolkit and make 'toolkit' available on PATH.";
 var MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+
+class ToolkitCliError extends Error {
+  enoent;
+  constructor(message, options = {}) {
+    super(message);
+    this.name = "ToolkitCliError";
+    this.enoent = Boolean(options.enoent);
+  }
+}
 var ALLOWED_ENV_KEYS = [
   "PATH",
   "HOME",
@@ -145,7 +628,7 @@ function sanitizeCliError(binary, result) {
     return `'${binary}' timed out before finishing.`;
   if (result.signal)
     return `'${binary}' was stopped by signal ${result.signal}.`;
-  const firstLine = result.stderr.replace(ANSI_RE, "").split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0 && !/bearer|token|secret|password|key=/i.test(l));
+  const firstLine = result.stderr.replace(ANSI_RE, "").split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0 && !containsSensitiveText(l));
   if (firstLine && firstLine.length <= 220)
     return firstLine;
   return `'${binary}' exited with code ${result.code ?? "unknown"}.`;
@@ -156,16 +639,83 @@ class CompanionRunner {
   now;
   children = new Set;
   execFn;
+  serviceHost;
   mutationTail = Promise.resolve();
   catalogModels = [];
   catalogFetchedAt = null;
   catalogError = null;
   catalogInflight = null;
+  statusCache = null;
+  statusInflight = null;
+  statusGen = 0;
+  needsConfigCommitted = undefined;
+  needsConfigTarget = undefined;
+  needsConfigLoop = null;
   stopped = false;
   constructor(options = {}) {
     this.env = buildChildEnv(options.env ?? process.env);
     this.now = options.now ?? Date.now;
     this.execFn = options.execFn ?? this.defaultExec;
+    this.serviceHost = options.serviceHost;
+  }
+  scheduleNeedsConfiguration(message) {
+    if (!this.serviceHost || this.stopped)
+      return;
+    if (this.needsConfigLoop !== null) {
+      if (this.needsConfigTarget === message)
+        return;
+      this.needsConfigTarget = message;
+      return;
+    }
+    if (this.needsConfigTarget === undefined && this.needsConfigCommitted === message) {
+      return;
+    }
+    this.needsConfigTarget = message;
+    this.needsConfigLoop = (async () => {
+      try {
+        while (!this.stopped && this.needsConfigTarget !== undefined) {
+          const next = this.needsConfigTarget;
+          if (next === this.needsConfigCommitted) {
+            this.needsConfigTarget = undefined;
+            break;
+          }
+          try {
+            await this.serviceHost.needsConfiguration(next);
+            this.needsConfigCommitted = next;
+            if (this.needsConfigTarget === next) {
+              this.needsConfigTarget = undefined;
+            }
+          } catch {
+            if (this.needsConfigTarget === next) {
+              this.needsConfigTarget = undefined;
+              break;
+            }
+          }
+        }
+      } finally {
+        this.needsConfigLoop = null;
+        if (!this.stopped && this.needsConfigTarget !== undefined && this.needsConfigTarget !== this.needsConfigCommitted) {
+          const pending = this.needsConfigTarget;
+          this.needsConfigTarget = undefined;
+          this.scheduleNeedsConfiguration(pending);
+        }
+      }
+    })();
+  }
+  async flushNeedsConfiguration() {
+    while (this.needsConfigLoop) {
+      await this.needsConfigLoop;
+    }
+  }
+  updateStatusCacheIfCurrent(gen, toolkit, doctor) {
+    if (this.statusGen !== gen)
+      return;
+    this.statusCache = {
+      view: buildStatusView({ toolkit, doctor }),
+      ok: true,
+      fetchedAt: this.now()
+    };
+    this.statusInflight = null;
   }
   defaultExec = (file, args, options) => new Promise((resolve) => {
     if (this.stopped) {
@@ -205,13 +755,19 @@ class CompanionRunner {
   async runToolkitJson(args, allowNonZeroJson = false) {
     const res = await this.execFn("toolkit", args, { timeoutMs: TOOLKIT_TIMEOUT_MS, env: this.env });
     if (res.code === 0 || allowNonZeroJson && res.stdout.trim().startsWith("{")) {
+      let parsed;
       try {
-        return JSON.parse(res.stdout);
+        parsed = JSON.parse(res.stdout);
       } catch {
-        throw new Error(`Invalid JSON output from 'toolkit ${args[0] ?? ""}'.`);
+        throw new ToolkitCliError(`Invalid JSON output from 'toolkit ${args[0] ?? ""}'.`);
       }
+      this.scheduleNeedsConfiguration(null);
+      return parsed;
     }
-    throw new Error(sanitizeCliError("toolkit", res));
+    if (res.enoent) {
+      this.scheduleNeedsConfiguration(TOOLKIT_MISSING_CONFIG_MESSAGE);
+    }
+    throw new ToolkitCliError(sanitizeCliError("toolkit", res), { enoent: res.enoent });
   }
   async getModels() {
     const raw = await this.runToolkitJson(["model", "list"]);
@@ -238,7 +794,9 @@ class CompanionRunner {
       const args = model === null ? ["model", "clear", target] : ["model", "set", target, model];
       const raw = await this.runToolkitJson(args);
       const toolkit = parseToolkitModelsState(raw);
+      const gen = ++this.statusGen;
       const doctor = await this.getDoctor();
+      this.updateStatusCacheIfCurrent(gen, toolkit, doctor);
       return { toolkit, doctor, changed: { target, model } };
     } finally {
       release();
@@ -284,13 +842,49 @@ class CompanionRunner {
     this.catalogInflight = job;
     return job;
   }
-  async getState() {
+  async getState(options = {}) {
+    const gen = ++this.statusGen;
     const [toolkit, doctor] = await Promise.all([this.getModels(), this.getDoctor()]);
+    this.updateStatusCacheIfCurrent(gen, toolkit, doctor);
     const currentCatalog = this.getCatalogSnapshot();
-    if (currentCatalog.stale && !currentCatalog.loading) {
+    if (options.eagerCatalog !== false && currentCatalog.stale && !currentCatalog.loading) {
       this.refreshCatalog(false);
     }
     return { toolkit, doctor, catalog: this.getCatalogSnapshot() };
+  }
+  getStatusView(force = false) {
+    if (!force && this.statusCache) {
+      const ttl = this.statusCache.ok ? STATUS_TTL_MS : STATUS_ERROR_TTL_MS;
+      if (this.now() - this.statusCache.fetchedAt <= ttl) {
+        return Promise.resolve(this.statusCache.view);
+      }
+    }
+    if (!force && this.statusInflight)
+      return this.statusInflight;
+    const gen = ++this.statusGen;
+    const job = (async () => {
+      let view;
+      let ok = false;
+      try {
+        const [toolkit, doctor] = await Promise.all([this.getModels(), this.getDoctor()]);
+        view = buildStatusView({ toolkit, doctor });
+        ok = true;
+      } catch (err) {
+        const enoent = err instanceof ToolkitCliError ? err.enoent : false;
+        const message = err instanceof Error ? err.message : "Toolkit companion service error.";
+        view = buildStatusView({ error: { message, enoent } });
+      }
+      if (this.statusGen === gen) {
+        this.statusCache = { view, ok, fetchedAt: this.now() };
+      }
+      return view;
+    })().finally(() => {
+      if (this.statusInflight === job) {
+        this.statusInflight = null;
+      }
+    });
+    this.statusInflight = job;
+    return job;
   }
   stop() {
     this.stopped = true;
@@ -396,8 +990,34 @@ function createCompanionServer(options) {
         return;
       }
       if (req.method === "GET" && url.pathname === "/state") {
-        const state = await runner.getState();
+        const eagerCatalog = url.searchParams.get("catalog") !== "lazy";
+        const state = await runner.getState({ eagerCatalog });
         sendJson(res, 200, state);
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/status") {
+        const force = url.searchParams.get("refresh") === "1";
+        const view = await runner.getStatusView(force);
+        sendJson(res, 200, view);
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/status") {
+        const body = await readJsonBody(req);
+        const keys = Object.keys(body);
+        if (keys.some((k) => k !== "id" && k !== "value")) {
+          sendJson(res, 400, { error: "unexpected fields in request body", message: "Unexpected fields in status action." });
+          return;
+        }
+        if (body.value !== undefined && typeof body.value !== "string") {
+          sendJson(res, 400, { error: "invalid status action value", message: "Invalid status action value." });
+          return;
+        }
+        if (body.id !== STATUS_RECHECK_CONTROL_ID) {
+          sendJson(res, 400, { error: "unknown status action", message: "Unknown status action." });
+          return;
+        }
+        const view = await runner.getStatusView(true);
+        sendJson(res, 200, view);
         return;
       }
       if (req.method === "GET" && url.pathname === "/catalog") {
@@ -427,7 +1047,7 @@ function createCompanionServer(options) {
         sendJson(res, 200, updated);
         return;
       }
-      if (url.pathname === "/health" || url.pathname === "/state" || url.pathname === "/catalog" || url.pathname === "/model") {
+      if (url.pathname === "/health" || url.pathname === "/state" || url.pathname === "/status" || url.pathname === "/catalog" || url.pathname === "/model") {
         sendJson(res, 405, { error: "method not allowed" });
         return;
       }
@@ -451,7 +1071,8 @@ var token = process.env.OPENCHAMBER_SERVICE_TOKEN ?? "";
 if (!Number.isInteger(port) || port < 1 || port > 65535 || !token) {
   throw new Error("OpenChamber service configuration unavailable.");
 }
-var runner = new CompanionRunner;
+var serviceHost = process.env[OPENCHAMBER_HOST_CALLBACK_URL_ENV] ? createServiceHost({ env: process.env }) : undefined;
+var runner = new CompanionRunner({ serviceHost });
 var server = createCompanionServer({ runner, token });
 var shutdown = () => {
   runner.stop();

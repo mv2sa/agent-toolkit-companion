@@ -5,14 +5,14 @@
     "": {
       "name": "agent-toolkit-companion",
       "devDependencies": {
-        "@openchamber/sdk": "2.10.2",
+        "@openchamber/sdk": "2.11.0",
         "@types/bun": "1.3.10",
         "typescript": "5.8.3",
       },
     },
   },
   "packages": {
-    "@openchamber/sdk": ["@openchamber/sdk@2.10.2", "", { "dependencies": { "zod": "^4.3.6" }, "bin": { "openchamber-guest-check": "scripts/check-guest.ts", "openchamber-guest-bundle": "scripts/bundle-guest.ts" } }, "sha512-qQV+pcm7irPG0IksdY51EROp6yMtl1lRzF+7A9dqJt6m0r+NGPkJCZ9a8ASmvozD5s7FcYCtrVCZ2wqORjl2CA=="],
+    "@openchamber/sdk": ["@openchamber/sdk@2.11.0", "", { "dependencies": { "zod": "^4.3.6" }, "bin": { "openchamber-guest-check": "scripts/check-guest.ts", "openchamber-guest-bundle": "scripts/bundle-guest.ts" } }, "sha512-KPpl23cDTCFnJcPxO7BFT0Nqqstfxfs56ov9jK+sm+EJvKmuYc/ahjE6L+ORxQ+knO1FQnA+Rj973wSqUdcYLg=="],
 
     "@types/bun": ["@types/bun@1.3.10", "", { "dependencies": { "bun-types": "1.3.10" } }, "sha512-0+rlrUrOrTSskibryHbvQkDOWRJwJZqZlxrUs1u4oOoTln8+WIXBPmAuCF35SWB2z4Zl3E84Nl/D0P7803nigQ=="],
 

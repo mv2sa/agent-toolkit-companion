@@ -1,4 +1,4 @@
-import { connectHost } from '@openchamber/sdk';
+import { connectHost, HostRequestError } from '@openchamber/sdk';
 import {
   applyHostReady,
   filterSelectOptions,
@@ -15,10 +15,12 @@ import {
 import {
   COMMON_VARIANTS,
   INHERIT_OPTION_ID,
+  formatHostModelRef,
   isValidModelRef,
   joinModelRef,
   splitModelRef,
   summarizePageDirty,
+  toHostModelRef,
   type CatalogSnapshot,
   type CompanionStateResponse,
   type PageDirtySummary,
@@ -32,6 +34,9 @@ interface ModelCardProps {
   title: string;
   description: string;
   savedModel: string | null;
+  useNativePicker: boolean;
+  onPickNativeModel: (current: string | null) => Promise<string | null | 'fallback'>;
+  onOpenFallbackPicker: (choice: ModelChoice) => void;
   onSave: (target: string, nextModel: string | null) => Promise<void>;
   onDirtyChange: () => void;
 }
@@ -292,7 +297,8 @@ function mountModelCard(parent: HTMLElement, initial: ModelCardProps, picker: Re
   const saveSlot = document.createElement('span');
   const resetSlot = document.createElement('span');
   const inheritSlot = document.createElement('span');
-  actions.append(saveSlot, resetSlot, inheritSlot);
+  const customIdSlot = document.createElement('span');
+  actions.append(saveSlot, resetSlot, inheritSlot, customIdSlot);
 
   card.append(head, controls, actions);
   parent.append(card);
@@ -301,6 +307,8 @@ function mountModelCard(parent: HTMLElement, initial: ModelCardProps, picker: Re
   let draftBase: string | null = splitModelRef(initial.savedModel).baseModel;
   let draftVariant: string = splitModelRef(initial.savedModel).variant;
   let saving = false;
+  let picking = false;
+  let cardDisposed = false;
 
   const computeCandidate = (): string | null => joinModelRef(draftBase, draftVariant);
 
@@ -308,18 +316,97 @@ function mountModelCard(parent: HTMLElement, initial: ModelCardProps, picker: Re
 
   const badge: BadgeHandle = mountBadge(badgeSlot, { label: 'Inherits session', tone: 'neutral' });
   const variantSelect = appendSelect(variantSlot, 'Effort / variant');
-  modelTrigger.addEventListener('click', () => {
-    picker.open({
-      trigger: modelTrigger,
+
+  function applyFallbackSelection(id: string) {
+    if (cardDisposed) return;
+    const parts = splitModelRef(id === INHERIT_OPTION_ID ? null : id);
+    draftBase = parts.baseModel;
+    if (!draftBase || parts.variant) draftVariant = parts.variant;
+    syncUi();
+  }
+
+  function openFallback(trigger: HTMLButtonElement) {
+    props.onOpenFallbackPicker({
+      trigger,
       title: props.title,
       current: draftBase,
-      onSelect(id) {
-        const parts = splitModelRef(id === INHERIT_OPTION_ID ? null : id);
-        draftBase = parts.baseModel;
-        if (!draftBase || parts.variant) draftVariant = parts.variant;
-        syncUi();
-      },
+      onSelect: applyFallbackSelection,
     });
+  }
+
+  function handleSaveClick() {
+    const candidate = computeCandidate();
+    if (saving || picking || candidate === props.savedModel) return;
+    if (candidate !== null && !isValidModelRef(candidate)) return;
+    saving = true;
+    syncUi();
+    void props.onSave(props.target, candidate).finally(() => {
+      saving = false;
+      if (!cardDisposed) syncUi();
+    });
+  }
+
+  function handleResetClick() {
+    if (saving || picking) return;
+    const parts = splitModelRef(props.savedModel);
+    draftBase = parts.baseModel;
+    draftVariant = parts.variant;
+    syncUi();
+  }
+
+  function handleInheritClick() {
+    if (saving || picking) return;
+    if (props.savedModel !== null) {
+      saving = true;
+      syncUi();
+      void props.onSave(props.target, null).finally(() => {
+        saving = false;
+        if (!cardDisposed) syncUi();
+      });
+      return;
+    }
+    if (draftBase !== null || draftVariant !== '') {
+      draftBase = null;
+      draftVariant = '';
+      syncUi();
+    }
+  }
+
+  function handleCustomIdClick() {
+    if (saving || picking) return;
+    const trigger = customIdSlot.querySelector<HTMLButtonElement>('button') ?? modelTrigger;
+    openFallback(trigger);
+  }
+
+  modelTrigger.addEventListener('click', () => {
+    if (saving || picking) return;
+    if (!props.useNativePicker) {
+      openFallback(modelTrigger);
+      return;
+    }
+    picking = true;
+    syncUi();
+    void (async () => {
+      let picked: string | null | 'fallback' = null;
+      try {
+        picked = await props.onPickNativeModel(draftBase);
+      } finally {
+        picking = false;
+      }
+      if (cardDisposed) return;
+      if (picked === 'fallback') {
+        syncUi();
+        openFallback(modelTrigger);
+        return;
+      }
+      if (typeof picked === 'string') {
+        draftBase = picked;
+      }
+      syncUi();
+      if (modelTrigger.isConnected && !modelTrigger.disabled) {
+        modelTrigger.focus({ preventScroll: true });
+      }
+    })();
   });
   variantSelect.addEventListener('change', () => {
     draftVariant = variantSelect.value;
@@ -330,42 +417,25 @@ function mountModelCard(parent: HTMLElement, initial: ModelCardProps, picker: Re
     variant: 'default',
     size: 'sm',
     disabled: true,
-    onClick: () => {
-      const candidate = computeCandidate();
-      if (saving || candidate === props.savedModel) return;
-      if (candidate !== null && !isValidModelRef(candidate)) return;
-      saving = true;
-      syncUi();
-      void props.onSave(props.target, candidate).finally(() => {
-        saving = false;
-        syncUi();
-      });
-    },
+    onClick: handleSaveClick,
   });
   const resetBtn: ButtonHandle = mountButton(resetSlot, {
     label: 'Reset',
     variant: 'ghost',
     size: 'sm',
-    onClick: () => {
-      const parts = splitModelRef(props.savedModel);
-      draftBase = parts.baseModel;
-      draftVariant = parts.variant;
-      syncUi();
-    },
+    onClick: handleResetClick,
   });
   const inheritBtn: ButtonHandle = mountButton(inheritSlot, {
-    label: 'Use session default',
+    label: 'Inherit',
     variant: 'outline',
     size: 'sm',
-    onClick: () => {
-      if (saving || props.savedModel === null) return;
-      saving = true;
-      syncUi();
-      void props.onSave(props.target, null).finally(() => {
-        saving = false;
-        syncUi();
-      });
-    },
+    onClick: handleInheritClick,
+  });
+  const customIdBtn: ButtonHandle = mountButton(customIdSlot, {
+    label: 'Custom ID',
+    variant: 'ghost',
+    size: 'sm',
+    onClick: handleCustomIdClick,
   });
 
   function syncUi() {
@@ -376,6 +446,7 @@ function mountModelCard(parent: HTMLElement, initial: ModelCardProps, picker: Re
     const candidate = computeCandidate();
     const dirty = candidate !== props.savedModel;
     const valid = candidate === null || isValidModelRef(candidate);
+    const hasOverride = props.savedModel !== null || draftBase !== null;
     card.dataset.dirty = String(dirty);
 
     badge.update(
@@ -386,57 +457,62 @@ function mountModelCard(parent: HTMLElement, initial: ModelCardProps, picker: Re
 
     modelValue.textContent = draftBase ?? 'Inherit session model';
     modelTrigger.setAttribute('aria-label', `Choose model for ${props.title}: ${modelValue.textContent}`);
-    modelTrigger.disabled = saving;
+    if (props.useNativePicker) {
+      modelTrigger.removeAttribute('aria-controls');
+      modelTrigger.removeAttribute('aria-expanded');
+    } else {
+      modelTrigger.setAttribute('aria-controls', 'model-picker');
+      if (!modelTrigger.hasAttribute('aria-expanded')) {
+        modelTrigger.setAttribute('aria-expanded', 'false');
+      }
+    }
+    modelTrigger.disabled = saving || picking;
     syncSelect(variantSelect, buildVariantOptions(draftVariant), draftVariant);
-    variantSelect.disabled = saving || !draftBase;
+    variantSelect.disabled = saving || picking || !draftBase;
 
     saveBtn.update({
       label: saving ? 'Saving...' : 'Save',
       variant: 'default',
       size: 'sm',
-      disabled: saving || !dirty || !valid,
+      disabled: saving || picking || !dirty || !valid,
       loading: saving,
-      onClick: () => {
-        const next = computeCandidate();
-        if (saving || next === props.savedModel) return;
-        if (next !== null && !isValidModelRef(next)) return;
-        saving = true;
-        syncUi();
-        void props.onSave(props.target, next).finally(() => {
-          saving = false;
-          syncUi();
-        });
-      },
+      onClick: handleSaveClick,
     });
     resetSlot.hidden = !dirty || saving;
     resetBtn.update({
       label: 'Reset',
       variant: 'ghost',
       size: 'sm',
-      disabled: saving,
-      onClick: () => {
-        const parts = splitModelRef(props.savedModel);
-        draftBase = parts.baseModel;
-        draftVariant = parts.variant;
-        syncUi();
-      },
+      disabled: saving || picking,
+      onClick: handleResetClick,
     });
-    inheritSlot.hidden = props.savedModel === null;
+    inheritSlot.hidden = !hasOverride;
     inheritBtn.update({
-      label: 'Use session default',
+      label: 'Inherit',
       variant: 'outline',
       size: 'sm',
-      disabled: saving,
-      onClick: () => {
-        if (saving || props.savedModel === null) return;
-        saving = true;
-        syncUi();
-        void props.onSave(props.target, null).finally(() => {
-          saving = false;
-          syncUi();
-        });
-      },
+      disabled: saving || picking,
+      onClick: handleInheritClick,
     });
+    inheritSlot.querySelector('button')?.setAttribute('aria-label', `Inherit session model for ${props.title}`);
+
+    customIdSlot.hidden = !props.useNativePicker;
+    customIdBtn.update({
+      label: 'Custom ID',
+      variant: 'ghost',
+      size: 'sm',
+      disabled: saving || picking,
+      onClick: handleCustomIdClick,
+    });
+    const customBtnEl = customIdSlot.querySelector('button');
+    if (customBtnEl) {
+      customBtnEl.setAttribute('aria-label', `Enter custom model ID for ${props.title}`);
+      customBtnEl.setAttribute('aria-haspopup', 'dialog');
+      customBtnEl.setAttribute('aria-controls', 'model-picker');
+      if (!customBtnEl.hasAttribute('aria-expanded')) {
+        customBtnEl.setAttribute('aria-expanded', 'false');
+      }
+    }
     props.onDirtyChange();
   }
 
@@ -457,11 +533,15 @@ function mountModelCard(parent: HTMLElement, initial: ModelCardProps, picker: Re
       syncUi();
     },
     dispose() {
+      cardDisposed = true;
       badge.dispose();
       picker.closeFor(modelTrigger);
+      const customBtnEl = customIdSlot.querySelector<HTMLButtonElement>('button');
+      if (customBtnEl) picker.closeFor(customBtnEl);
       saveBtn.dispose();
       resetBtn.dispose();
       inheritBtn.dispose();
+      customIdBtn.dispose();
       card.remove();
     },
   };
@@ -490,9 +570,11 @@ function mountApp() {
 
   let toolkit: ToolkitModelsState | null = null;
   let doctor: ToolkitDoctorState | null = null;
-  let catalog: CatalogSnapshot = { models: [], fetchedAt: null, stale: true, loading: true, error: null };
+  let catalog: CatalogSnapshot = { models: [], fetchedAt: null, stale: true, loading: false, error: null };
   let errorBanner: string | null = null;
   let showDoctorDetails = false;
+  let useNativeModelPicker = false;
+  let nativePickerOpen = false;
   let busy = false;
   let disposed = false;
   let dirtySummary: PageDirtySummary = { dirty: false };
@@ -540,15 +622,49 @@ function mountApp() {
     label: 'Refresh',
     variant: 'outline',
     size: 'sm',
-    onClick: () => { void loadState(true); },
+    onClick: () => { void loadState(!useNativeModelPicker); },
   });
 
   const catalogRefreshBtn = mountButton(catalogRefreshSlot, {
-    label: 'Refresh models',
+    label: 'Refresh catalog',
     variant: 'ghost',
     size: 'xs',
     onClick: () => { void loadCatalog(true); },
   });
+
+  function openFallbackPicker(choice: ModelChoice) {
+    if (catalog.fetchedAt === null && !catalog.loading) {
+      void loadCatalog(false);
+    }
+    modelPicker.open(choice);
+  }
+
+  async function pickNativeModel(currentBase: string | null): Promise<string | null | 'fallback'> {
+    if (disposed || nativePickerOpen) return null;
+    nativePickerOpen = true;
+    try {
+      const current = toHostModelRef(currentBase) ?? undefined;
+      const picked = await host.pickModel(current ? { current } : {});
+      if (!picked) return null;
+      const formatted = formatHostModelRef(picked);
+      if (!formatted) {
+        await host.toast({ kind: 'error', message: 'Selected model ID is not valid for Agent Toolkit.' }).catch(() => undefined);
+        return null;
+      }
+      return formatted;
+    } catch (err) {
+      if (err instanceof HostRequestError && err.code === 'UNSUPPORTED') {
+        useNativeModelPicker = false;
+        if (!disposed) render();
+        return 'fallback';
+      }
+      const msg = err instanceof Error ? err.message : 'Could not open model picker.';
+      await host.toast({ kind: 'error', message: msg }).catch(() => undefined);
+      return null;
+    } finally {
+      nativePickerOpen = false;
+    }
+  }
 
   function setBanner(props: { tone: 'info' | 'success' | 'warning' | 'error'; title: string; body?: string } | null) {
     if (!props) {
@@ -610,6 +726,11 @@ function mountApp() {
       const parsed = parseJsonBody(resp.body);
       if (resp.status >= 200 && resp.status < 300 && parsed && typeof parsed === 'object') {
         catalog = parsed as CatalogSnapshot;
+      } else {
+        const msg = parsed && typeof parsed === 'object' && 'error' in parsed && typeof (parsed as { error?: unknown }).error === 'string'
+          ? (parsed as { error: string }).error
+          : 'Model catalog unavailable.';
+        catalog = { ...catalog, loading: false, error: msg };
       }
     } catch (err) {
       catalog = { ...catalog, loading: false, error: err instanceof Error ? err.message : 'Model catalog unavailable.' };
@@ -622,7 +743,11 @@ function mountApp() {
     busy = true;
     renderHeader();
     try {
-      const resp = await host.serviceRequest({ method: 'GET', path: '/state' });
+      const resp = await host.serviceRequest({
+        method: 'GET',
+        path: '/state',
+        query: useNativeModelPicker ? { catalog: 'lazy' } : undefined,
+      });
       const data = parseJsonBody(resp.body) as CompanionStateResponse | { error?: string } | null;
       if (resp.status < 200 || resp.status >= 300 || !data || !('toolkit' in data)) {
         errorBanner = data && 'error' in data && typeof data.error === 'string'
@@ -636,7 +761,7 @@ function mountApp() {
         if (doctor && (!doctor.ok || doctor.warnings.length > 0)) {
           showDoctorDetails = true;
         }
-        if (alsoRefreshCatalog || (catalog.models.length === 0 && !catalog.error)) {
+        if (!useNativeModelPicker && (alsoRefreshCatalog || (catalog.models.length === 0 && !catalog.error))) {
           void loadCatalog(alsoRefreshCatalog);
         }
       }
@@ -677,7 +802,7 @@ function mountApp() {
       size: 'sm',
       disabled: busy,
       loading: busy,
-      onClick: () => { void loadState(true); },
+      onClick: () => { void loadState(!useNativeModelPicker); },
     });
   }
 
@@ -704,16 +829,27 @@ function mountApp() {
 
   function renderCatalogFooter() {
     if (catalog.loading && catalog.models.length === 0) {
-      catalogStatusEl.textContent = 'Loading available models from OpenCode...';
+      catalogStatusEl.textContent = useNativeModelPicker
+        ? 'Loading fallback catalog from OpenCode...'
+        : 'Loading available models from OpenCode...';
     } else if (catalog.models.length > 0) {
-      catalogStatusEl.textContent = `${catalog.models.length} models loaded from OpenCode${catalog.loading ? ' (refreshing...)' : ''}`;
+      const suffix = catalog.loading ? ' (refreshing...)' : '';
+      catalogStatusEl.textContent = useNativeModelPicker
+        ? `${catalog.models.length} fallback models loaded from OpenCode${suffix}`
+        : `${catalog.models.length} models loaded from OpenCode${suffix}`;
     } else if (catalog.error) {
-      catalogStatusEl.textContent = `Catalog unavailable (${catalog.error}). Enter a model ID in the picker.`;
+      catalogStatusEl.textContent = useNativeModelPicker
+        ? `Fallback catalog unavailable (${catalog.error}). Enter a model ID in Custom ID.`
+        : `Catalog unavailable (${catalog.error}). Enter a model ID in the picker.`;
+    } else if (useNativeModelPicker && catalog.fetchedAt === null) {
+      catalogStatusEl.textContent = 'Using OpenChamber model picker. Fallback catalog loads on demand.';
     } else {
-      catalogStatusEl.textContent = 'No models returned by OpenCode. Enter a model ID in the picker.';
+      catalogStatusEl.textContent = useNativeModelPicker
+        ? 'No fallback models returned by OpenCode. Enter a model ID in Custom ID.'
+        : 'No models returned by OpenCode. Enter a model ID in the picker.';
     }
     catalogRefreshBtn.update({
-      label: catalog.loading ? 'Refreshing...' : 'Refresh models',
+      label: catalog.loading ? 'Refreshing...' : 'Refresh catalog',
       variant: 'ghost',
       size: 'xs',
       disabled: catalog.loading,
@@ -752,6 +888,9 @@ function mountApp() {
       title: 'Default session model',
       description: 'Written to `model` in machine.local.jsonc and rendered atomically to opencode.json.',
       savedModel: toolkit.default_model,
+      useNativePicker: useNativeModelPicker,
+      onPickNativeModel: pickNativeModel,
+      onOpenFallbackPicker: openFallbackPicker,
       onSave: saveModel,
       onDirtyChange: syncPageDirty,
     };
@@ -771,6 +910,9 @@ function mountApp() {
         title: `@${agent.id}`,
         description: agent.description,
         savedModel: agent.model,
+        useNativePicker: useNativeModelPicker,
+        onPickNativeModel: pickNativeModel,
+        onOpenFallbackPicker: openFallbackPicker,
         onSave: saveModel,
         onDirtyChange: syncPageDirty,
       };
@@ -786,11 +928,16 @@ function mountApp() {
 
   let started = false;
   const unready = host.onReady((context) => {
+    const nextNativePicker = context.features?.modelPicker === true;
+    const pickerModeChanged = nextNativePicker !== useNativeModelPicker;
+    useNativeModelPicker = nextNativePicker;
     applyHostReady(context, document.documentElement);
     modelPicker.updateKeyboard(context.device?.keyboard ?? 0);
     if (!started) {
       started = true;
       void loadState(false);
+    } else if (pickerModeChanged) {
+      render();
     }
   });
 
