@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import fs from 'node:fs/promises';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import {
   createServiceHost,
@@ -1071,7 +1072,7 @@ describe('native settings, toolkit-path validation, and scheduled doctor alerts'
   });
 
   test('verifies executable files on disk and rejects directories, non-executables, and missing files', async () => {
-    const tmpDir = await fs.mkdtemp('/tmp/opencode/companion-path-test-');
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'companion-path-test-'));
     try {
       const execFile = path.join(tmpDir, 'toolkit');
       const symlinkFile = path.join(tmpDir, 'toolkit-link');
@@ -1097,7 +1098,7 @@ describe('native settings, toolkit-path validation, and scheduled doctor alerts'
   });
 
   test('uses validated toolkit-path from serviceHost.readSettings() and fails closed on invalid paths', async () => {
-    const tmpDir = await fs.mkdtemp('/tmp/opencode/companion-settings-runner-');
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'companion-settings-runner-'));
     const validBinary = path.join(tmpDir, 'toolkit-custom');
     const nonExecBinary = path.join(tmpDir, 'toolkit-readonly');
     await fs.writeFile(validBinary, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
@@ -1162,7 +1163,7 @@ describe('native settings, toolkit-path validation, and scheduled doctor alerts'
   });
 
   test('handles POST /schedule with deduplicated 0600 persisted alerts and fails closed on I/O errors', async () => {
-    const dataDir = await fs.mkdtemp('/tmp/opencode/companion-schedule-data-');
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'companion-schedule-data-'));
     let settings: Record<string, string> = { [SETTING_DOCTOR_ALERTS_ID]: 'false' };
     let doctorOk = false;
     let doctorIssues = [
@@ -1362,7 +1363,7 @@ describe('native settings, toolkit-path validation, and scheduled doctor alerts'
       expect(notifications).toHaveLength(4);
 
       // Fail-closed when data dir is read-only (unwritable).
-      const roDir = await fs.mkdtemp('/tmp/opencode/companion-ro-data-');
+      const roDir = await fs.mkdtemp(path.join(os.tmpdir(), 'companion-ro-data-'));
       try {
         await fs.chmod(roDir, 0o500);
         const roRunner = new CompanionRunner({ execFn: mockExec, dataDir: roDir, serviceHost });
