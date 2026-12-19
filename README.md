@@ -10,6 +10,20 @@ Because `mv2sa/agent-toolkit` installs immutable, read-only agent markdown symli
 - **Zero-iframe Work Status health section:** Contributes a native `statusSection.source` (`GET /status` and `POST /status` `recheck`) showing doctor health, active release ID, active model override count, sanitized issue/warning notes, a **Recheck** header button, and a concise collapsed summary.
 - **Setup diagnostics:** Reports a missing `toolkit` binary (`ENOENT`) to OpenChamber via `serviceHost.needsConfiguration` and clears the notice automatically once `toolkit` is available.
 
+## Screenshots
+
+Captured in stock OpenChamber 2.11.0 (dark mode) using synthetic models, agents, and `toolkit doctor` output. Phone captures use browser emulation and are not a physical-device test.
+
+### Companion page on desktop
+
+![Agent Toolkit Companion desktop page showing default session model, dynamically discovered specialist agent cards, Inherit and Custom ID controls, and healthy toolkit doctor status](docs/screenshots/companion-desktop.png)
+
+### Work Status health card and emulated phone view
+
+<img src="docs/screenshots/work-status-desktop.png" alt="Work Status Agent Toolkit section showing Healthy doctor badge, release ID, active model override count, and Recheck button" width="320">
+
+<img src="docs/screenshots/companion-mobile.png" alt="Agent Toolkit Companion on an emulated phone showing single-column model controls and doctor status" width="390">
+
 ## Prerequisites
 
 1. Install [`mv2sa/agent-toolkit`](https://github.com/mv2sa/agent-toolkit) (with `toolkit model`, `schema_version: 1`).
