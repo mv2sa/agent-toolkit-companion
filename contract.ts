@@ -1,4 +1,4 @@
-import type { GuestModelRef, GuestStatusRow, GuestStatusView } from '@openchamber/sdk';
+import type { GuestModelRef, GuestNotifyRequest, GuestStatusRow, GuestStatusView } from '@openchamber/sdk';
 
 export const EXPECTED_MODEL_SCHEMA_VERSION = 1;
 
@@ -10,12 +10,23 @@ export const PAGE_DIRTY_REASON_MAX = 200;
 
 export const STATUS_SUMMARY_MAX = 60;
 export const STATUS_RECHECK_CONTROL_ID = 'recheck';
+export const SETTING_TOOLKIT_PATH_ID = 'toolkit-path';
+export const SETTING_DOCTOR_ALERTS_ID = 'doctor-alerts';
+export const SCHEDULE_DOCTOR_CHECK_ID = 'doctor-check';
+export const DOCTOR_ALERT_NOTIFICATION_TAG = 'toolkit-doctor';
+export const TOOLKIT_PATH_MAX = 1024;
+const NOTIFY_TITLE_MAX = 120;
+const NOTIFY_BODY_MAX = 500;
 const STATUS_VALUE_MAX = 80;
 const STATUS_NOTE_MAX = 300;
 const STATUS_ISSUES_DISPLAY_MAX = 4;
 const STATUS_WARNINGS_DISPLAY_MAX = 3;
 const HOST_MODEL_PROVIDER_ID_MAX = 128;
 const HOST_MODEL_ID_MAX = 256;
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const SHELL_META_RE = /[;&|$`<>()\[\]{}*?!~'"\\#%\s]/;
+const SAFE_ABS_POSIX_PATH_RE = /^\/[A-Za-z0-9._+-]+(?:\/[A-Za-z0-9._+-]+)*$/;
 
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][AB012]/g;
 const RELEASE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -497,5 +508,99 @@ export function buildStatusView(input: {
     rows,
     controls,
     summary: buildStatusSummary({ releaseId: rawRelease, doctor }),
+  };
+}
+
+export interface CompanionSettings {
+  toolkitPath: string | null;
+  toolkitPathError: string | null;
+  doctorAlerts: boolean;
+}
+
+export type ToolkitPathValidation =
+  | { ok: true; path: string }
+  | { ok: false; error: string };
+
+export function validateToolkitPathSyntax(raw: string): ToolkitPathValidation {
+  if (typeof raw !== 'string') {
+    return { ok: false, error: "Configured 'toolkit-path' must be an absolute executable path." };
+  }
+  if (CONTROL_CHAR_RE.test(raw)) {
+    return { ok: false, error: "Configured 'toolkit-path' contains disallowed control characters." };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Configured 'toolkit-path' cannot be empty." };
+  }
+  if (trimmed.length > TOOLKIT_PATH_MAX) {
+    return { ok: false, error: "Configured 'toolkit-path' exceeds the maximum allowed path length." };
+  }
+  if (SHELL_META_RE.test(trimmed)) {
+    return { ok: false, error: "Configured 'toolkit-path' contains disallowed shell metacharacters or whitespace." };
+  }
+  if (!trimmed.startsWith('/')) {
+    return { ok: false, error: "Configured 'toolkit-path' must be an absolute path starting with '/'." };
+  }
+  if (trimmed.endsWith('/') || trimmed.includes('//')) {
+    return { ok: false, error: "Configured 'toolkit-path' must point directly to an executable file." };
+  }
+  const segments = trimmed.split('/').slice(1);
+  if (segments.length === 0 || segments.some((segment) => segment === '.' || segment === '..')) {
+    return { ok: false, error: "Configured 'toolkit-path' must not contain '.' or '..' path traversal segments." };
+  }
+  if (!SAFE_ABS_POSIX_PATH_RE.test(trimmed)) {
+    return { ok: false, error: "Configured 'toolkit-path' contains unsupported path characters." };
+  }
+  return { ok: true, path: trimmed };
+}
+
+export function parseCompanionSettings(raw: Record<string, string> | null | undefined): CompanionSettings {
+  const settings = raw && typeof raw === 'object' ? raw : {};
+  const doctorAlerts = settings[SETTING_DOCTOR_ALERTS_ID] === 'true';
+  const rawPath = settings[SETTING_TOOLKIT_PATH_ID];
+  if (typeof rawPath !== 'string') {
+    return { toolkitPath: null, toolkitPathError: null, doctorAlerts };
+  }
+  if (CONTROL_CHAR_RE.test(rawPath)) {
+    return {
+      toolkitPath: null,
+      toolkitPathError: "Configured 'toolkit-path' contains disallowed control characters.",
+      doctorAlerts,
+    };
+  }
+  if (rawPath.trim().length === 0) {
+    return { toolkitPath: null, toolkitPathError: null, doctorAlerts };
+  }
+  const validated = validateToolkitPathSyntax(rawPath);
+  if (!validated.ok) {
+    return { toolkitPath: null, toolkitPathError: validated.error, doctorAlerts };
+  }
+  return { toolkitPath: validated.path, toolkitPathError: null, doctorAlerts };
+}
+
+export function buildDoctorAlertNotification(doctor: ToolkitDoctorState): GuestNotifyRequest {
+  const sanitizedIssues = doctor.issues
+    .map((issue) => sanitizeStatusText(issue, 160))
+    .filter((issue) => issue.length > 0);
+  const count = doctor.issues.length;
+  const title = clampText(
+    count > 0
+      ? `Doctor found ${count} configuration issue${count === 1 ? '' : 's'}`
+      : 'Toolkit doctor detected configuration drift',
+    NOTIFY_TITLE_MAX,
+  );
+  let body: string;
+  if (sanitizedIssues.length === 0) {
+    body = 'Open Agent Toolkit to inspect toolkit doctor details.';
+  } else {
+    const shown = sanitizedIssues.slice(0, 3);
+    const more = sanitizedIssues.length - shown.length;
+    const suffix = more > 0 ? `; +${more} more` : '';
+    body = clampText(`${shown.join('; ')}${suffix}`, NOTIFY_BODY_MAX);
+  }
+  return {
+    title,
+    body,
+    tag: DOCTOR_ALERT_NOTIFICATION_TAG,
   };
 }
