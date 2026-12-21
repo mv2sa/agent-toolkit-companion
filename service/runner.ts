@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { execFile, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -18,7 +19,6 @@ import {
   parseCompanionSettings,
   parseToolkitDoctorState,
   parseToolkitModelsState,
-  sanitizeStatusText,
   validateToolkitPathSyntax,
   type CatalogSnapshot,
   type CompanionSettings,
@@ -356,14 +356,20 @@ export class CompanionRunner {
     return job;
   }
 
-  private async resolveToolkitBinary(preloaded?: CompanionSettings): Promise<string> {
+  private async resolveToolkitBinary(preloaded?: CompanionSettings, deadlineAt?: number): Promise<string> {
     const settings = preloaded ?? await this.readCompanionSettings();
     if (settings.toolkitPathError) {
       this.scheduleNeedsConfiguration(settings.toolkitPathError);
       throw new ToolkitCliError(settings.toolkitPathError, { invalidPath: true });
     }
     if (settings.toolkitPath) {
+      if (deadlineAt !== undefined && deadlineAt - this.now() <= 0) {
+        throw new ScheduleDeadlineError();
+      }
       const verified = await this.verifyExecutableFn(settings.toolkitPath);
+      if (deadlineAt !== undefined && deadlineAt - this.now() <= 0) {
+        throw new ScheduleDeadlineError();
+      }
       if (!verified.ok) {
         this.scheduleNeedsConfiguration(verified.error);
         throw new ToolkitCliError(verified.error, { invalidPath: true });
@@ -426,11 +432,19 @@ export class CompanionRunner {
   private async runToolkitJson(
     args: readonly string[],
     allowNonZeroJson = false,
-    options: { timeoutMs?: number; settings?: CompanionSettings } = {},
+    options: { timeoutMs?: number; settings?: CompanionSettings; deadlineAt?: number } = {},
   ): Promise<unknown> {
-    const binary = await this.resolveToolkitBinary(options.settings);
+    const binary = await this.resolveToolkitBinary(options.settings, options.deadlineAt);
+    let effectiveTimeout = options.timeoutMs ?? TOOLKIT_TIMEOUT_MS;
+    if (options.deadlineAt !== undefined) {
+      const remaining = options.deadlineAt - this.now();
+      if (remaining <= 0) {
+        throw new ScheduleDeadlineError();
+      }
+      effectiveTimeout = Math.min(effectiveTimeout, remaining);
+    }
     const res = await this.execFn(binary, args, {
-      timeoutMs: options.timeoutMs ?? TOOLKIT_TIMEOUT_MS,
+      timeoutMs: effectiveTimeout,
       env: this.env,
     });
     if (res.code === 0 || (allowNonZeroJson && res.stdout.trim().startsWith('{'))) {
@@ -454,7 +468,7 @@ export class CompanionRunner {
     return parseToolkitModelsState(raw);
   }
 
-  async getDoctor(options: { timeoutMs?: number; settings?: CompanionSettings } = {}): Promise<ToolkitDoctorState> {
+  async getDoctor(options: { timeoutMs?: number; settings?: CompanionSettings; deadlineAt?: number } = {}): Promise<ToolkitDoctorState> {
     // doctor returns exit code 1 when ok=false; stdout still holds structured JSON.
     const raw = await this.runToolkitJson(['doctor', '--skip-cli'], true, options);
     return parseToolkitDoctorState(raw);
@@ -632,7 +646,7 @@ export class CompanionRunner {
       let doctor: ToolkitDoctorState;
       try {
         doctor = await raceWithDeadline(
-          this.getDoctor({ timeoutMs: doctorBudget, settings }),
+          this.getDoctor({ timeoutMs: doctorBudget, settings, deadlineAt }),
           remainingMs(),
         );
       } catch (err) {
@@ -659,7 +673,11 @@ export class CompanionRunner {
       }
 
       if (doctor.ok) {
-        if (dedupeState.lastAlertHash !== null || (dedupeState.pendingAlertHash ?? null) !== null) {
+        if (
+          dedupeState.lastAlertHash !== null ||
+          (dedupeState.pendingAlertHash ?? null) !== null ||
+          (dedupeState.pendingAttemptId ?? null) !== null
+        ) {
           let cancelled = false;
           try {
             await raceWithDeadline(
@@ -669,6 +687,7 @@ export class CompanionRunner {
                   v: 1,
                   lastAlertHash: null,
                   pendingAlertHash: null,
+                  pendingAttemptId: null,
                   updatedAt: this.now(),
                 });
               }),
@@ -685,11 +704,13 @@ export class CompanionRunner {
         return { ok: true, status: 'healthy', notified: false };
       }
 
-      const sanitizedIssues = doctor.issues
-        .map((issue) => sanitizeStatusText(issue, 160))
+      // Hash complete normalized diagnostics (only the SHA-256 digest is persisted) so distinct
+      // paths, redacted secrets, or long messages never collide; display stays sanitized separately.
+      const normalizedIssues = doctor.issues
+        .map((issue) => issue.trim())
         .filter((issue) => issue.length > 0);
       const driftHash = computeDoctorDriftHash(
-        sanitizedIssues.length > 0 ? sanitizedIssues : ['doctor-unhealthy'],
+        normalizedIssues.length > 0 ? normalizedIssues : ['doctor-unhealthy'],
       );
       // Skip only once delivery was confirmed; a pendingAlertHash from an interrupted run is retried.
       if (dedupeState.lastAlertHash === driftHash) {
@@ -700,18 +721,26 @@ export class CompanionRunner {
         return { ok: true, status: 'notify-unavailable', notified: false };
       }
 
-      // Phase 1: persist pending state (0600, atomic, serialized) before sending so I/O failures fail closed
-      // without alert spam while preserving retryability if the process exits mid-delivery.
+      const attemptId = crypto.randomUUID();
+      let alreadyConfirmed = false;
+      // Phase 1: re-read and persist pending attempt state (0600, atomic, serialized) before sending
+      // so I/O failures fail closed without alert spam and concurrent attempts stay isolated by attemptId.
       {
         let cancelled = false;
         try {
           await raceWithDeadline(
             this.withDedupeLock(async () => {
               if (cancelled) return;
+              const latest = await readDoctorAlertDedupeState(this.dataDir);
+              if (latest.lastAlertHash === driftHash) {
+                alreadyConfirmed = true;
+                return;
+              }
               await writeDoctorAlertDedupeState(this.dataDir, {
                 v: 1,
-                lastAlertHash: dedupeState.lastAlertHash,
+                lastAlertHash: latest.lastAlertHash,
                 pendingAlertHash: driftHash,
+                pendingAttemptId: attemptId,
                 updatedAt: this.now(),
               });
             }),
@@ -725,10 +754,41 @@ export class CompanionRunner {
           return { ok: false, status: 'dedupe-io-error', notified: false };
         }
       }
+      if (alreadyConfirmed) {
+        return { ok: true, status: 'deduplicated', notified: false };
+      }
 
       if (remainingMs() <= 0) {
         return { ok: false, status: 'deadline-exceeded', notified: false };
       }
+
+      const finalizeAttempt = async (wasDelivered: boolean): Promise<void> => {
+        const latest = await readDoctorAlertDedupeState(this.dataDir);
+        const ownsPending = latest.pendingAttemptId === attemptId && latest.pendingAlertHash === driftHash;
+        if (wasDelivered) {
+          // Confirm delivery and clear pending state if it belongs to this attempt or the same drift hash.
+          const clearPending = ownsPending || latest.pendingAlertHash === driftHash;
+          await writeDoctorAlertDedupeState(this.dataDir, {
+            v: 1,
+            lastAlertHash: driftHash,
+            pendingAlertHash: clearPending ? null : (latest.pendingAlertHash ?? null),
+            pendingAttemptId: clearPending ? null : (latest.pendingAttemptId ?? null),
+            updatedAt: this.now(),
+          });
+          return;
+        }
+        // Failed/muted attempt: preserve any already-confirmed lastAlertHash (e.g. from a late
+        // prior delivery) and clear pending fields ONLY if this attempt still owns them.
+        if (ownsPending) {
+          await writeDoctorAlertDedupeState(this.dataDir, {
+            v: 1,
+            lastAlertHash: latest.lastAlertHash,
+            pendingAlertHash: null,
+            pendingAttemptId: null,
+            updatedAt: this.now(),
+          });
+        }
+      };
 
       const notification = buildDoctorAlertNotification(doctor);
       const notifyPromise = this.serviceHost.notify(notification);
@@ -748,32 +808,22 @@ export class CompanionRunner {
 
       if (notifyTimedOut) {
         // Reconcile late notification settlement in the background through the serialized dedupe lock,
-        // committing only if pendingAlertHash still matches driftHash so newer runs are never overwritten.
+        // keyed by attemptId so overlapping attempts cannot clobber each other or a confirmed delivery.
         void notifyPromise.then(
-          (lateResult) => this.withDedupeLock(async () => {
-            const latest = await readDoctorAlertDedupeState(this.dataDir).catch(() => null);
-            if (!latest || latest.pendingAlertHash !== driftHash) return;
-            await writeDoctorAlertDedupeState(this.dataDir, lateResult.delivered
-              ? { v: 1, lastAlertHash: driftHash, pendingAlertHash: null, updatedAt: this.now() }
-              : { v: 1, lastAlertHash: latest.lastAlertHash, pendingAlertHash: null, updatedAt: this.now() },
-            ).catch(() => undefined);
-          }),
-          () => undefined,
+          (lateResult) => this.withDedupeLock(() => finalizeAttempt(lateResult.delivered).catch(() => undefined)),
+          () => this.withDedupeLock(() => finalizeAttempt(false).catch(() => undefined)),
         );
         return { ok: false, status: 'deadline-exceeded', notified: false };
       }
 
-      // Phase 2: commit delivered hash only after acceptance, or clear pending state; surface I/O errors.
-      const nextDedupeState = delivered
-        ? { v: 1 as const, lastAlertHash: driftHash, pendingAlertHash: null, updatedAt: this.now() }
-        : { v: 1 as const, lastAlertHash: dedupeState.lastAlertHash, pendingAlertHash: null, updatedAt: this.now() };
+      // Phase 2: merge against latest state under the dedupe lock; surface persistence errors.
       {
         let cancelled = false;
         try {
           await raceWithDeadline(
             this.withDedupeLock(async () => {
               if (cancelled) return;
-              await writeDoctorAlertDedupeState(this.dataDir, nextDedupeState);
+              await finalizeAttempt(delivered);
             }),
             remainingMs(),
           );

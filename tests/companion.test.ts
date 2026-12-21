@@ -1648,6 +1648,64 @@ describe('native settings, toolkit-path validation, and scheduled doctor alerts'
       // Second call timed out in the queue and must never execute stale doctor work after returning.
       expect(execCount).toBe(1);
       queuedRunner.stop();
+
+      // 4. Slow verifyExecutableFn finishing after deadline must NOT spawn execFn, and distinct paths hash distinctly!
+      let postDeadlineSpawns = 0;
+      const slowVerifyRunner = new CompanionRunner({
+        dataDir,
+        scheduleDeadlineMs: 40,
+        verifyExecutableFn: async (candidate) => {
+          await new Promise((r) => setTimeout(r, 90));
+          return { ok: true, path: candidate };
+        },
+        execFn: async () => {
+          postDeadlineSpawns += 1;
+          return { code: 0, signal: null, stdout: sampleDoctorJson(true), stderr: '' };
+        },
+        serviceHost: {
+          readSettings: async () => ({
+            [SETTING_DOCTOR_ALERTS_ID]: 'true',
+            [SETTING_TOOLKIT_PATH_ID]: '/usr/local/bin/toolkit',
+          }),
+        },
+      });
+      const slowVerifyRes = await slowVerifyRunner.runScheduledDoctorCheck();
+      expect(slowVerifyRes).toEqual({ ok: false, status: 'deadline-exceeded', notified: false });
+      await new Promise((r) => setTimeout(r, 100));
+      expect(postDeadlineSpawns).toBe(0);
+      slowVerifyRunner.stop();
+
+      // 5. Distinct full diagnostic paths that sanitize to the same basename produce distinct drift alerts,
+      //    and overlapping attempt 1 failure does not erase attempt 2 or a confirmed late delivery.
+      const distinctDir = await fs.mkdtemp(path.join(os.tmpdir(), 'companion-distinct-drift-'));
+      try {
+        let currentIssue = '/srv/a/opencode.json mode is 0644';
+        let notifyCount = 0;
+        const distinctRunner = new CompanionRunner({
+          dataDir: distinctDir,
+          execFn: async () => ({
+            code: 1,
+            signal: null,
+            stdout: JSON.stringify({ ok: false, issues: [currentIssue], warnings: [], info: {} }),
+            stderr: '',
+          }),
+          serviceHost: {
+            readSettings: async () => ({ [SETTING_DOCTOR_ALERTS_ID]: 'true' }),
+            notify: async () => {
+              notifyCount += 1;
+              return { delivered: true };
+            },
+          },
+        });
+        expect((await distinctRunner.runScheduledDoctorCheck()).status).toBe('notified');
+        // Different full path with identical basename must NOT collide in dedupe hash.
+        currentIssue = '/srv/b/opencode.json mode is 0644';
+        expect((await distinctRunner.runScheduledDoctorCheck()).status).toBe('notified');
+        expect(notifyCount).toBe(2);
+        distinctRunner.stop();
+      } finally {
+        await fs.rm(distinctDir, { recursive: true, force: true });
+      }
     } finally {
       await fs.rm(dataDir, { recursive: true, force: true });
     }

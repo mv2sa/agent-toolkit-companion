@@ -6,11 +6,13 @@ export const DEDUPE_FILENAME = 'doctor-alert-state.json';
 const DEDUPE_SCHEMA_VERSION = 1;
 const DEDUPE_MAX_BYTES = 4096;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+const ATTEMPT_ID_RE = /^[a-f0-9-]{8,64}$/;
 
 export interface DoctorAlertDedupeState {
   v: 1;
   lastAlertHash: string | null;
   pendingAlertHash?: string | null;
+  pendingAttemptId?: string | null;
   updatedAt: number | null;
 }
 
@@ -53,7 +55,13 @@ export async function readDoctorAlertDedupeState(dataDir: string | undefined): P
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
     if (code === 'ENOENT') {
-      return { v: DEDUPE_SCHEMA_VERSION, lastAlertHash: null, pendingAlertHash: null, updatedAt: null };
+      return {
+        v: DEDUPE_SCHEMA_VERSION,
+        lastAlertHash: null,
+        pendingAlertHash: null,
+        pendingAttemptId: null,
+        updatedAt: null,
+      };
     }
     throw new DedupeIoError('Could not inspect doctor alert dedupe state.');
   }
@@ -87,10 +95,20 @@ export async function readDoctorAlertDedupeState(dataDir: string | undefined): P
     record.pendingAlertHash === undefined ||
     record.pendingAlertHash === null ||
     (typeof record.pendingAlertHash === 'string' && SHA256_HEX_RE.test(record.pendingAlertHash));
+  const validPendingAttemptId =
+    record.pendingAttemptId === undefined ||
+    record.pendingAttemptId === null ||
+    (typeof record.pendingAttemptId === 'string' && ATTEMPT_ID_RE.test(record.pendingAttemptId));
   const validUpdatedAt =
     record.updatedAt === null ||
     (typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt));
-  if (record.v !== DEDUPE_SCHEMA_VERSION || !validHash || !validPendingHash || !validUpdatedAt) {
+  if (
+    record.v !== DEDUPE_SCHEMA_VERSION ||
+    !validHash ||
+    !validPendingHash ||
+    !validPendingAttemptId ||
+    !validUpdatedAt
+  ) {
     throw new DedupeIoError('Doctor alert dedupe state failed schema validation.');
   }
 
@@ -98,6 +116,7 @@ export async function readDoctorAlertDedupeState(dataDir: string | undefined): P
     v: DEDUPE_SCHEMA_VERSION,
     lastAlertHash: record.lastAlertHash as string | null,
     pendingAlertHash: (record.pendingAlertHash ?? null) as string | null,
+    pendingAttemptId: (record.pendingAttemptId ?? null) as string | null,
     updatedAt: record.updatedAt as number | null,
   };
 }
@@ -130,10 +149,12 @@ export async function writeDoctorAlertDedupeState(
     v: DEDUPE_SCHEMA_VERSION,
     lastAlertHash: state.lastAlertHash,
     pendingAlertHash: state.pendingAlertHash ?? null,
+    pendingAttemptId: state.pendingAttemptId ?? null,
     updatedAt: state.updatedAt,
   });
 
   let handle: fs.FileHandle | null = null;
+  let dirHandle: fs.FileHandle | null = null;
   try {
     handle = await fs.open(tmpPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
     await handle.writeFile(payload, 'utf8');
@@ -143,9 +164,24 @@ export async function writeDoctorAlertDedupeState(
     handle = null;
     await fs.rename(tmpPath, filePath);
     await fs.chmod(filePath, 0o600);
+    // Sync the parent directory so the atomic rename is durable across power loss / crash.
+    dirHandle = await fs.open(dir, fs.constants.O_RDONLY);
+    try {
+      await dirHandle.sync();
+    } catch (syncErr) {
+      const code = (syncErr as NodeJS.ErrnoException | null)?.code;
+      if (code !== 'EINVAL' && code !== 'EROFS' && code !== 'EBADF') {
+        throw syncErr;
+      }
+    }
+    await dirHandle.close();
+    dirHandle = null;
   } catch {
     if (handle) {
       await handle.close().catch(() => undefined);
+    }
+    if (dirHandle) {
+      await dirHandle.close().catch(() => undefined);
     }
     await fs.unlink(tmpPath).catch(() => undefined);
     throw new DedupeIoError('Could not persist doctor alert dedupe state.');

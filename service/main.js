@@ -255,6 +255,7 @@ var QUOTA_PROVIDER_IDLE_MS = 10 * 60000;
 var SURFACE_CONTROLLERS = ["none", "agent", "user"];
 var CONTROLLERS = new Set(SURFACE_CONTROLLERS);
 // service/runner.ts
+import crypto2 from "node:crypto";
 import { execFile } from "node:child_process";
 import fs2 from "node:fs/promises";
 import os from "node:os";
@@ -665,6 +666,7 @@ var DEDUPE_FILENAME = "doctor-alert-state.json";
 var DEDUPE_SCHEMA_VERSION = 1;
 var DEDUPE_MAX_BYTES = 4096;
 var SHA256_HEX_RE = /^[a-f0-9]{64}$/;
+var ATTEMPT_ID_RE = /^[a-f0-9-]{8,64}$/;
 
 class DedupeIoError extends Error {
   constructor(message) {
@@ -701,7 +703,13 @@ async function readDoctorAlertDedupeState(dataDir) {
   } catch (err) {
     const code = err?.code;
     if (code === "ENOENT") {
-      return { v: DEDUPE_SCHEMA_VERSION, lastAlertHash: null, pendingAlertHash: null, updatedAt: null };
+      return {
+        v: DEDUPE_SCHEMA_VERSION,
+        lastAlertHash: null,
+        pendingAlertHash: null,
+        pendingAttemptId: null,
+        updatedAt: null
+      };
     }
     throw new DedupeIoError("Could not inspect doctor alert dedupe state.");
   }
@@ -726,14 +734,16 @@ async function readDoctorAlertDedupeState(dataDir) {
   const record = parsed;
   const validHash = record.lastAlertHash === null || typeof record.lastAlertHash === "string" && SHA256_HEX_RE.test(record.lastAlertHash);
   const validPendingHash = record.pendingAlertHash === undefined || record.pendingAlertHash === null || typeof record.pendingAlertHash === "string" && SHA256_HEX_RE.test(record.pendingAlertHash);
+  const validPendingAttemptId = record.pendingAttemptId === undefined || record.pendingAttemptId === null || typeof record.pendingAttemptId === "string" && ATTEMPT_ID_RE.test(record.pendingAttemptId);
   const validUpdatedAt = record.updatedAt === null || typeof record.updatedAt === "number" && Number.isFinite(record.updatedAt);
-  if (record.v !== DEDUPE_SCHEMA_VERSION || !validHash || !validPendingHash || !validUpdatedAt) {
+  if (record.v !== DEDUPE_SCHEMA_VERSION || !validHash || !validPendingHash || !validPendingAttemptId || !validUpdatedAt) {
     throw new DedupeIoError("Doctor alert dedupe state failed schema validation.");
   }
   return {
     v: DEDUPE_SCHEMA_VERSION,
     lastAlertHash: record.lastAlertHash,
     pendingAlertHash: record.pendingAlertHash ?? null,
+    pendingAttemptId: record.pendingAttemptId ?? null,
     updatedAt: record.updatedAt
   };
 }
@@ -758,9 +768,11 @@ async function writeDoctorAlertDedupeState(dataDir, state) {
     v: DEDUPE_SCHEMA_VERSION,
     lastAlertHash: state.lastAlertHash,
     pendingAlertHash: state.pendingAlertHash ?? null,
+    pendingAttemptId: state.pendingAttemptId ?? null,
     updatedAt: state.updatedAt
   });
   let handle = null;
+  let dirHandle = null;
   try {
     handle = await fs.open(tmpPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 384);
     await handle.writeFile(payload, "utf8");
@@ -770,9 +782,25 @@ async function writeDoctorAlertDedupeState(dataDir, state) {
     handle = null;
     await fs.rename(tmpPath, filePath);
     await fs.chmod(filePath, 384);
+    dirHandle = await fs.open(dir, fs.constants.O_RDONLY);
+    try {
+      await dirHandle.sync();
+    } catch (syncErr) {
+      const code = syncErr?.code;
+      if (code !== "EINVAL" && code !== "EROFS" && code !== "EBADF") {
+        throw syncErr;
+      }
+    }
+    await dirHandle.close();
+    dirHandle = null;
   } catch {
     if (handle) {
       await handle.close().catch(() => {
+        return;
+      });
+    }
+    if (dirHandle) {
+      await dirHandle.close().catch(() => {
         return;
       });
     }
@@ -1063,14 +1091,20 @@ class CompanionRunner {
     this.settingsInflight = job;
     return job;
   }
-  async resolveToolkitBinary(preloaded) {
+  async resolveToolkitBinary(preloaded, deadlineAt) {
     const settings = preloaded ?? await this.readCompanionSettings();
     if (settings.toolkitPathError) {
       this.scheduleNeedsConfiguration(settings.toolkitPathError);
       throw new ToolkitCliError(settings.toolkitPathError, { invalidPath: true });
     }
     if (settings.toolkitPath) {
+      if (deadlineAt !== undefined && deadlineAt - this.now() <= 0) {
+        throw new ScheduleDeadlineError;
+      }
       const verified = await this.verifyExecutableFn(settings.toolkitPath);
+      if (deadlineAt !== undefined && deadlineAt - this.now() <= 0) {
+        throw new ScheduleDeadlineError;
+      }
       if (!verified.ok) {
         this.scheduleNeedsConfiguration(verified.error);
         throw new ToolkitCliError(verified.error, { invalidPath: true });
@@ -1125,9 +1159,17 @@ class CompanionRunner {
     this.children.add(child);
   });
   async runToolkitJson(args, allowNonZeroJson = false, options = {}) {
-    const binary = await this.resolveToolkitBinary(options.settings);
+    const binary = await this.resolveToolkitBinary(options.settings, options.deadlineAt);
+    let effectiveTimeout = options.timeoutMs ?? TOOLKIT_TIMEOUT_MS;
+    if (options.deadlineAt !== undefined) {
+      const remaining = options.deadlineAt - this.now();
+      if (remaining <= 0) {
+        throw new ScheduleDeadlineError;
+      }
+      effectiveTimeout = Math.min(effectiveTimeout, remaining);
+    }
     const res = await this.execFn(binary, args, {
-      timeoutMs: options.timeoutMs ?? TOOLKIT_TIMEOUT_MS,
+      timeoutMs: effectiveTimeout,
       env: this.env
     });
     if (res.code === 0 || allowNonZeroJson && res.stdout.trim().startsWith("{")) {
@@ -1304,7 +1346,7 @@ class CompanionRunner {
       }
       let doctor;
       try {
-        doctor = await raceWithDeadline(this.getDoctor({ timeoutMs: doctorBudget, settings }), remainingMs());
+        doctor = await raceWithDeadline(this.getDoctor({ timeoutMs: doctorBudget, settings, deadlineAt }), remainingMs());
       } catch (err) {
         if (err instanceof ScheduleDeadlineError || remainingMs() <= 0) {
           return { ok: false, status: "deadline-exceeded", notified: false };
@@ -1324,7 +1366,7 @@ class CompanionRunner {
         return { ok: false, status: "dedupe-io-error", notified: false };
       }
       if (doctor.ok) {
-        if (dedupeState.lastAlertHash !== null || (dedupeState.pendingAlertHash ?? null) !== null) {
+        if (dedupeState.lastAlertHash !== null || (dedupeState.pendingAlertHash ?? null) !== null || (dedupeState.pendingAttemptId ?? null) !== null) {
           let cancelled = false;
           try {
             await raceWithDeadline(this.withDedupeLock(async () => {
@@ -1334,6 +1376,7 @@ class CompanionRunner {
                 v: 1,
                 lastAlertHash: null,
                 pendingAlertHash: null,
+                pendingAttemptId: null,
                 updatedAt: this.now()
               });
             }), remainingMs());
@@ -1347,24 +1390,32 @@ class CompanionRunner {
         }
         return { ok: true, status: "healthy", notified: false };
       }
-      const sanitizedIssues = doctor.issues.map((issue) => sanitizeStatusText(issue, 160)).filter((issue) => issue.length > 0);
-      const driftHash = computeDoctorDriftHash(sanitizedIssues.length > 0 ? sanitizedIssues : ["doctor-unhealthy"]);
+      const normalizedIssues = doctor.issues.map((issue) => issue.trim()).filter((issue) => issue.length > 0);
+      const driftHash = computeDoctorDriftHash(normalizedIssues.length > 0 ? normalizedIssues : ["doctor-unhealthy"]);
       if (dedupeState.lastAlertHash === driftHash) {
         return { ok: true, status: "deduplicated", notified: false };
       }
       if (!this.serviceHost?.notify) {
         return { ok: true, status: "notify-unavailable", notified: false };
       }
+      const attemptId = crypto2.randomUUID();
+      let alreadyConfirmed = false;
       {
         let cancelled = false;
         try {
           await raceWithDeadline(this.withDedupeLock(async () => {
             if (cancelled)
               return;
+            const latest = await readDoctorAlertDedupeState(this.dataDir);
+            if (latest.lastAlertHash === driftHash) {
+              alreadyConfirmed = true;
+              return;
+            }
             await writeDoctorAlertDedupeState(this.dataDir, {
               v: 1,
-              lastAlertHash: dedupeState.lastAlertHash,
+              lastAlertHash: latest.lastAlertHash,
               pendingAlertHash: driftHash,
+              pendingAttemptId: attemptId,
               updatedAt: this.now()
             });
           }), remainingMs());
@@ -1376,9 +1427,36 @@ class CompanionRunner {
           return { ok: false, status: "dedupe-io-error", notified: false };
         }
       }
+      if (alreadyConfirmed) {
+        return { ok: true, status: "deduplicated", notified: false };
+      }
       if (remainingMs() <= 0) {
         return { ok: false, status: "deadline-exceeded", notified: false };
       }
+      const finalizeAttempt = async (wasDelivered) => {
+        const latest = await readDoctorAlertDedupeState(this.dataDir);
+        const ownsPending = latest.pendingAttemptId === attemptId && latest.pendingAlertHash === driftHash;
+        if (wasDelivered) {
+          const clearPending = ownsPending || latest.pendingAlertHash === driftHash;
+          await writeDoctorAlertDedupeState(this.dataDir, {
+            v: 1,
+            lastAlertHash: driftHash,
+            pendingAlertHash: clearPending ? null : latest.pendingAlertHash ?? null,
+            pendingAttemptId: clearPending ? null : latest.pendingAttemptId ?? null,
+            updatedAt: this.now()
+          });
+          return;
+        }
+        if (ownsPending) {
+          await writeDoctorAlertDedupeState(this.dataDir, {
+            v: 1,
+            lastAlertHash: latest.lastAlertHash,
+            pendingAlertHash: null,
+            pendingAttemptId: null,
+            updatedAt: this.now()
+          });
+        }
+      };
       const notification = buildDoctorAlertNotification(doctor);
       const notifyPromise = this.serviceHost.notify(notification);
       let delivered = false;
@@ -1395,26 +1473,20 @@ class CompanionRunner {
         }
       }
       if (notifyTimedOut) {
-        notifyPromise.then((lateResult) => this.withDedupeLock(async () => {
-          const latest = await readDoctorAlertDedupeState(this.dataDir).catch(() => null);
-          if (!latest || latest.pendingAlertHash !== driftHash)
-            return;
-          await writeDoctorAlertDedupeState(this.dataDir, lateResult.delivered ? { v: 1, lastAlertHash: driftHash, pendingAlertHash: null, updatedAt: this.now() } : { v: 1, lastAlertHash: latest.lastAlertHash, pendingAlertHash: null, updatedAt: this.now() }).catch(() => {
-            return;
-          });
-        }), () => {
+        notifyPromise.then((lateResult) => this.withDedupeLock(() => finalizeAttempt(lateResult.delivered).catch(() => {
           return;
-        });
+        })), () => this.withDedupeLock(() => finalizeAttempt(false).catch(() => {
+          return;
+        })));
         return { ok: false, status: "deadline-exceeded", notified: false };
       }
-      const nextDedupeState = delivered ? { v: 1, lastAlertHash: driftHash, pendingAlertHash: null, updatedAt: this.now() } : { v: 1, lastAlertHash: dedupeState.lastAlertHash, pendingAlertHash: null, updatedAt: this.now() };
       {
         let cancelled = false;
         try {
           await raceWithDeadline(this.withDedupeLock(async () => {
             if (cancelled)
               return;
-            await writeDoctorAlertDedupeState(this.dataDir, nextDedupeState);
+            await finalizeAttempt(delivered);
           }), remainingMs());
         } catch (err) {
           cancelled = true;
@@ -1447,7 +1519,7 @@ class CompanionRunner {
 }
 
 // service/server.ts
-import crypto2 from "node:crypto";
+import crypto3 from "node:crypto";
 import http from "node:http";
 var MAX_BODY_BYTES = 8 * 1024;
 function authorized(header, expectedToken) {
@@ -1458,7 +1530,7 @@ function authorized(header, expectedToken) {
   const b = Buffer.from(expectedToken, "utf8");
   if (a.length !== b.length)
     return false;
-  return crypto2.timingSafeEqual(a, b);
+  return crypto3.timingSafeEqual(a, b);
 }
 function sendJson(res, status, body) {
   if (res.headersSent || res.destroyed)
