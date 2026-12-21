@@ -10,6 +10,7 @@ const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 export interface DoctorAlertDedupeState {
   v: 1;
   lastAlertHash: string | null;
+  pendingAlertHash?: string | null;
   updatedAt: number | null;
 }
 
@@ -52,7 +53,7 @@ export async function readDoctorAlertDedupeState(dataDir: string | undefined): P
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | null)?.code;
     if (code === 'ENOENT') {
-      return { v: DEDUPE_SCHEMA_VERSION, lastAlertHash: null, updatedAt: null };
+      return { v: DEDUPE_SCHEMA_VERSION, lastAlertHash: null, pendingAlertHash: null, updatedAt: null };
     }
     throw new DedupeIoError('Could not inspect doctor alert dedupe state.');
   }
@@ -82,16 +83,21 @@ export async function readDoctorAlertDedupeState(dataDir: string | undefined): P
   const validHash =
     record.lastAlertHash === null ||
     (typeof record.lastAlertHash === 'string' && SHA256_HEX_RE.test(record.lastAlertHash));
+  const validPendingHash =
+    record.pendingAlertHash === undefined ||
+    record.pendingAlertHash === null ||
+    (typeof record.pendingAlertHash === 'string' && SHA256_HEX_RE.test(record.pendingAlertHash));
   const validUpdatedAt =
     record.updatedAt === null ||
     (typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt));
-  if (record.v !== DEDUPE_SCHEMA_VERSION || !validHash || !validUpdatedAt) {
+  if (record.v !== DEDUPE_SCHEMA_VERSION || !validHash || !validPendingHash || !validUpdatedAt) {
     throw new DedupeIoError('Doctor alert dedupe state failed schema validation.');
   }
 
   return {
     v: DEDUPE_SCHEMA_VERSION,
     lastAlertHash: record.lastAlertHash as string | null,
+    pendingAlertHash: (record.pendingAlertHash ?? null) as string | null,
     updatedAt: record.updatedAt as number | null,
   };
 }
@@ -123,6 +129,7 @@ export async function writeDoctorAlertDedupeState(
   const payload = JSON.stringify({
     v: DEDUPE_SCHEMA_VERSION,
     lastAlertHash: state.lastAlertHash,
+    pendingAlertHash: state.pendingAlertHash ?? null,
     updatedAt: state.updatedAt,
   });
 

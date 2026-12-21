@@ -180,8 +180,8 @@ export function createCompanionServer(options: {
           return;
         }
         const result = await runner.runScheduledDoctorCheck();
-        if (!result.ok && result.status === 'dedupe-io-error') {
-          sendJson(res, 500, result);
+        if (!result.ok && (result.status === 'dedupe-io-error' || result.status === 'settings-error' || result.status === 'deadline-exceeded')) {
+          sendJson(res, result.status === 'deadline-exceeded' ? 504 : 500, result);
           return;
         }
         sendJson(res, 200, result);

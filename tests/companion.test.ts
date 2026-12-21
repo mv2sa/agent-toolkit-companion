@@ -10,6 +10,7 @@ import {
   SERVICE_HOST_PATH,
   SERVICE_SCHEDULE_PATH,
   SERVICE_SCHEDULE_WIRE_VERSION,
+  ServiceHostError,
   type GuestNotifyRequest,
   type GuestStatusView,
 } from '@openchamber/sdk';
@@ -557,6 +558,11 @@ describe('HTTP companion server', () => {
             statusCalls.push(parsed.input.needsConfiguration);
             res.writeHead(200, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ result: { saved: true } }));
+            return;
+          }
+          if (parsed.method === 'settings.read') {
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ result: { settings: {} } }));
             return;
           }
         }
@@ -1402,5 +1408,248 @@ describe('native settings, toolkit-path validation, and scheduled doctor alerts'
     expect(payload.body).toContain('+1 more');
     expect(payload.body).not.toContain('alice');
     expect(payload.body).not.toContain('top-secret');
+  });
+
+  test('fails closed on transient readSettings errors, allows UNSUPPORTED fallback, and reuses one settings snapshot per mutation', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'companion-settings-failclosed-'));
+    const binA = path.join(tmpDir, 'toolkit-a');
+    const binB = path.join(tmpDir, 'toolkit-b');
+    await fs.writeFile(binA, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    await fs.writeFile(binB, '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+    await fs.chmod(binA, 0o700);
+    await fs.chmod(binB, 0o700);
+
+    let mode: 'transient-error' | 'unsupported' | 'switch-after-first' = 'transient-error';
+    let readCount = 0;
+    const execCalls: Array<{ file: string; args: readonly string[] }> = [];
+    const configNotices: Array<string | null> = [];
+
+    const mockExec: ExecRunner = async (file, args) => {
+      execCalls.push({ file, args });
+      if (args[0] === 'model') return { code: 0, signal: null, stdout: sampleToolkitJson('openai/gpt-5'), stderr: '' };
+      return { code: 0, signal: null, stdout: sampleDoctorJson(true), stderr: '' };
+    };
+
+    const runner = new CompanionRunner({
+      execFn: mockExec,
+      serviceHost: {
+        readSettings: async () => {
+          readCount += 1;
+          if (mode === 'transient-error') {
+            throw new ServiceHostError('temporary IPC failure', 'HOST_UNAVAILABLE', 503);
+          }
+          if (mode === 'unsupported') {
+            throw new ServiceHostError('method not supported', 'UNSUPPORTED', 501);
+          }
+          return { [SETTING_TOOLKIT_PATH_ID]: readCount === 3 ? binA : binB };
+        },
+        needsConfiguration: async (message) => {
+          configNotices.push(message);
+          return { saved: true };
+        },
+      },
+    });
+
+    try {
+      // Transient host readSettings error must fail closed without falling back to PATH or clearing notices.
+      await expect(runner.setOrClearModel('default', 'openai/gpt-5')).rejects.toThrow('extension settings');
+      await runner.flushNeedsConfiguration();
+      expect(execCalls).toHaveLength(0);
+      expect(configNotices).toHaveLength(0);
+
+      // UNSUPPORTED on an older host falls back cleanly to PATH 'toolkit'.
+      mode = 'unsupported';
+      await runner.getModels();
+      await runner.flushNeedsConfiguration();
+      expect(execCalls.map((c) => c.file)).toEqual(['toolkit']);
+
+      // Mutation + follow-up doctor reuse a single readSettings() snapshot (binA for both, never mixing binA/binB).
+      mode = 'switch-after-first';
+      const readsBefore = readCount;
+      await runner.setOrClearModel('default', 'openai/gpt-5');
+      expect(readCount - readsBefore).toBe(1);
+      expect(execCalls.slice(-2).map((c) => c.file)).toEqual([binA, binA]);
+
+      // Once native settings support has been established, even UNSUPPORTED/501 must fail closed (never PATH fallback).
+      mode = 'unsupported';
+      const execBeforeClosed = execCalls.length;
+      await expect(runner.setOrClearModel('default', 'openai/gpt-5')).rejects.toThrow('extension settings');
+      expect(execCalls.length).toBe(execBeforeClosed);
+    } finally {
+      runner.stop();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('persists pendingAlertHash before notify, retries interrupted deliveries, and surfaces persistence/rollback errors', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'companion-dedupe-twophase-'));
+    const statePath = path.join(dataDir, DEDUPE_FILENAME);
+    let sawPendingBeforeNotify = false;
+    let notifyCalls = 0;
+    let makeDirReadOnlyDuringNotify = false;
+    let deliverResult = true;
+
+    const mockExec: ExecRunner = async () => ({
+      code: 1,
+      signal: null,
+      stdout: JSON.stringify({ ok: false, issues: ['Config drifted'], warnings: [], info: {} }),
+      stderr: '',
+    });
+
+    const runner = new CompanionRunner({
+      execFn: mockExec,
+      dataDir,
+      now: () => 1_700_000_000_000,
+      serviceHost: {
+        readSettings: async () => ({ [SETTING_DOCTOR_ALERTS_ID]: 'true' }),
+        notify: async () => {
+          notifyCalls += 1;
+          const midRaw = JSON.parse(await fs.readFile(statePath, 'utf8')) as {
+            lastAlertHash: string | null;
+            pendingAlertHash: string | null;
+          };
+          if (midRaw.lastAlertHash === null && typeof midRaw.pendingAlertHash === 'string') {
+            sawPendingBeforeNotify = true;
+          }
+          if (makeDirReadOnlyDuringNotify) {
+            await fs.chmod(dataDir, 0o500);
+          }
+          return deliverResult
+            ? ({ delivered: true } as const)
+            : ({ delivered: false, reason: 'extension-disabled' } as const);
+        },
+      },
+    });
+
+    try {
+      // Simulate an interrupted prior run that wrote pendingAlertHash before crashing (lastAlertHash still null).
+      const pendingHash = 'a'.repeat(64);
+      await fs.writeFile(
+        statePath,
+        JSON.stringify({ v: 1, lastAlertHash: null, pendingAlertHash: pendingHash, updatedAt: 1_699_999_000_000 }),
+        { mode: 0o600 },
+      );
+
+      // Next run must NOT treat pending state as delivered; it must deliver and then commit lastAlertHash.
+      const res = await runner.runScheduledDoctorCheck();
+      expect(res).toEqual({ ok: true, status: 'notified', notified: true });
+      expect(sawPendingBeforeNotify).toBe(true);
+      expect(notifyCalls).toBe(1);
+      const afterCommit = JSON.parse(await fs.readFile(statePath, 'utf8')) as {
+        lastAlertHash: string | null;
+        pendingAlertHash: string | null;
+      };
+      expect(afterCommit.lastAlertHash).toMatch(/^[a-f0-9]{64}$/);
+      expect(afterCommit.pendingAlertHash).toBeNull();
+
+      // Rollback persistence failure after a muted notification must surface dedupe-io-error (not silently swallow).
+      await fs.unlink(statePath);
+      deliverResult = false;
+      makeDirReadOnlyDuringNotify = true;
+      const rollbackErr = await runner.runScheduledDoctorCheck();
+      expect(rollbackErr).toEqual({ ok: false, status: 'dedupe-io-error', notified: false });
+      await fs.chmod(dataDir, 0o700);
+      // Pending state left on disk still retries once delivery succeeds and directory is writable.
+      deliverResult = true;
+      makeDirReadOnlyDuringNotify = false;
+      const retryRes = await runner.runScheduledDoctorCheck();
+      expect(retryRes).toEqual({ ok: true, status: 'notified', notified: true });
+    } finally {
+      runner.stop();
+      await fs.chmod(dataDir, 0o700).catch(() => undefined);
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('enforces end-to-end schedule deadline across stalled readSettings, stalled notify, and overlapping queued requests', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'companion-schedule-deadline-'));
+    try {
+      // 1. Stalled readSettings IPC returns deadline-exceeded promptly.
+      const stalledSettingsRunner = new CompanionRunner({
+        dataDir,
+        scheduleDeadlineMs: 80,
+        execFn: async () => ({ code: 0, signal: null, stdout: sampleDoctorJson(true), stderr: '' }),
+        serviceHost: {
+          readSettings: () => new Promise<Record<string, string>>(() => undefined),
+        },
+      });
+      const t0 = Date.now();
+      const stalledSettingsRes = await stalledSettingsRunner.runScheduledDoctorCheck();
+      expect(stalledSettingsRes).toEqual({ ok: false, status: 'deadline-exceeded', notified: false });
+      expect(Date.now() - t0).toBeLessThan(1_000);
+      stalledSettingsRunner.stop();
+
+      // 2. Stalled notify IPC returns deadline-exceeded promptly; late acceptance reconciles lastAlertHash so next run deduplicates.
+      let resolveLateNotify!: (res: { delivered: true }) => void;
+      let lateNotifyCalls = 0;
+      const stalledNotifyRunner = new CompanionRunner({
+        dataDir,
+        scheduleDeadlineMs: 80,
+        execFn: async () => ({
+          code: 1,
+          signal: null,
+          stdout: JSON.stringify({ ok: false, issues: ['Drift detected'], warnings: [], info: {} }),
+          stderr: '',
+        }),
+        serviceHost: {
+          readSettings: async () => ({ [SETTING_DOCTOR_ALERTS_ID]: 'true' }),
+          notify: () => {
+            lateNotifyCalls += 1;
+            return new Promise((resolve) => {
+              resolveLateNotify = resolve;
+            });
+          },
+        },
+      });
+      const t1 = Date.now();
+      const stalledNotifyRes = await stalledNotifyRunner.runScheduledDoctorCheck();
+      expect(stalledNotifyRes).toEqual({ ok: false, status: 'deadline-exceeded', notified: false });
+      expect(Date.now() - t1).toBeLessThan(1_000);
+      // Late notification succeeds after HTTP 504 returned -> reconciler commits lastAlertHash cleanly!
+      resolveLateNotify({ delivered: true });
+      await new Promise((r) => setTimeout(r, 40));
+      const dedupedAfterLate = await stalledNotifyRunner.runScheduledDoctorCheck();
+      expect(dedupedAfterLate).toEqual({ ok: true, status: 'deduplicated', notified: false });
+      expect(lateNotifyCalls).toBe(1);
+      stalledNotifyRunner.stop();
+
+      // 3. Overlapping queued request respects end-to-end deadline while first run holds the queue.
+      let releaseFirst!: () => void;
+      const firstStarted = new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      let holdFirst!: () => void;
+      const firstHold = new Promise<void>((resolve) => {
+        holdFirst = resolve;
+      });
+      let execCount = 0;
+      const queuedRunner = new CompanionRunner({
+        dataDir,
+        scheduleDeadlineMs: 120,
+        execFn: async () => {
+          execCount += 1;
+          if (execCount === 1) {
+            releaseFirst();
+            await firstHold;
+          }
+          return { code: 0, signal: null, stdout: sampleDoctorJson(true), stderr: '' };
+        },
+        serviceHost: {
+          readSettings: async () => ({ [SETTING_DOCTOR_ALERTS_ID]: 'true' }),
+        },
+      });
+      const run1 = queuedRunner.runScheduledDoctorCheck();
+      await firstStarted;
+      const run2 = queuedRunner.runScheduledDoctorCheck();
+      const res2 = await run2;
+      expect(res2).toEqual({ ok: false, status: 'deadline-exceeded', notified: false });
+      holdFirst();
+      await run1;
+      // Second call timed out in the queue and must never execute stale doctor work after returning.
+      expect(execCount).toBe(1);
+      queuedRunner.stop();
+    } finally {
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
   });
 });

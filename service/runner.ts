@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   OPENCHAMBER_SERVICE_DATA_DIR,
+  ServiceHostError,
   type GuestStatusView,
   type ServiceHost,
 } from '@openchamber/sdk';
@@ -34,6 +35,7 @@ import {
 
 export const TOOLKIT_TIMEOUT_MS = 15_000;
 export const SCHEDULE_DOCTOR_TIMEOUT_MS = 8_000;
+export const SCHEDULE_TOTAL_DEADLINE_MS = 9_500;
 export const CATALOG_TIMEOUT_MS = 30_000;
 export const CATALOG_TTL_MS = 5 * 60 * 1000;
 export const STATUS_TTL_MS = 30_000;
@@ -53,6 +55,8 @@ export type ScheduledDoctorCheckStatus =
   | 'notify-unavailable'
   | 'notify-failed'
   | 'dedupe-io-error'
+  | 'settings-error'
+  | 'deadline-exceeded'
   | 'toolkit-error';
 
 export interface ScheduledDoctorCheckResult {
@@ -61,15 +65,66 @@ export interface ScheduledDoctorCheckResult {
   notified: boolean;
 }
 
+class ScheduleDeadlineError extends Error {
+  constructor() {
+    super('Scheduled doctor check exceeded deadline.');
+    this.name = 'ScheduleDeadlineError';
+  }
+}
+
+function isUnsupportedHostSettingsError(error: unknown): boolean {
+  const isNoHostEnv = (code: unknown, status: unknown, message: unknown): boolean =>
+    code === 'HOST_UNAVAILABLE'
+    && status === 0
+    && typeof message === 'string'
+    && message.includes('not started by OpenChamber');
+  if (error instanceof ServiceHostError) {
+    return error.code === 'UNSUPPORTED'
+      || error.status === 501
+      || isNoHostEnv(error.code, error.status, error.message);
+  }
+  if (error && typeof error === 'object') {
+    const rec = error as { code?: unknown; status?: unknown; message?: unknown };
+    if (rec.code === 'UNSUPPORTED' || rec.status === 501) return true;
+    if (isNoHostEnv(rec.code, rec.status, rec.message)) return true;
+  }
+  return false;
+}
+
+function raceWithDeadline<T>(promise: Promise<T>, remainingMs: number): Promise<T> {
+  if (remainingMs <= 0) {
+    // Prevent unhandled rejection if the underlying promise settles later.
+    void promise.catch(() => undefined);
+    return Promise.reject(new ScheduleDeadlineError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new ScheduleDeadlineError());
+    }, remainingMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
 export class ToolkitCliError extends Error {
   readonly enoent: boolean;
   readonly invalidPath: boolean;
+  readonly settingsError: boolean;
 
-  constructor(message: string, options: { enoent?: boolean; invalidPath?: boolean } = {}) {
+  constructor(message: string, options: { enoent?: boolean; invalidPath?: boolean; settingsError?: boolean } = {}) {
     super(message);
     this.name = 'ToolkitCliError';
     this.enoent = Boolean(options.enoent);
     this.invalidPath = Boolean(options.invalidPath);
+    this.settingsError = Boolean(options.settingsError);
   }
 }
 
@@ -169,6 +224,9 @@ export class CompanionRunner {
   private readonly execFn: ExecRunner;
   private readonly verifyExecutableFn: (candidatePath: string) => Promise<ToolkitPathValidation>;
   private readonly serviceHost: CompanionServiceHost | undefined;
+  private readonly scheduleDeadlineMs: number;
+  private hostSettingsObserved = false;
+  private dedupeChain: Promise<unknown> = Promise.resolve();
   private mutationTail: Promise<void> = Promise.resolve();
   private scheduleTail: Promise<void> = Promise.resolve();
   private settingsInflight: Promise<CompanionSettings> | null = null;
@@ -191,6 +249,7 @@ export class CompanionRunner {
     execFn?: ExecRunner;
     verifyExecutableFn?: (candidatePath: string) => Promise<ToolkitPathValidation>;
     serviceHost?: CompanionServiceHost;
+    scheduleDeadlineMs?: number;
   } = {}) {
     this.env = buildChildEnv(options.env ?? process.env);
     this.dataDir = options.dataDir ?? options.env?.[OPENCHAMBER_SERVICE_DATA_DIR];
@@ -198,6 +257,7 @@ export class CompanionRunner {
     this.execFn = options.execFn ?? this.defaultExec;
     this.verifyExecutableFn = options.verifyExecutableFn ?? verifyExecutableToolkitPath;
     this.serviceHost = options.serviceHost;
+    this.scheduleDeadlineMs = options.scheduleDeadlineMs ?? SCHEDULE_TOTAL_DEADLINE_MS;
   }
 
   private scheduleNeedsConfiguration(message: string | null): void {
@@ -251,19 +311,43 @@ export class CompanionRunner {
     }
   }
 
-  readCompanionSettings(): Promise<CompanionSettings> {
+  private withDedupeLock<T>(action: () => Promise<T>): Promise<T> {
+    const run = this.dedupeChain.catch(() => undefined).then(action);
+    this.dedupeChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  readCompanionSettings(options: { timeoutMs?: number } = {}): Promise<CompanionSettings> {
     if (!this.serviceHost?.readSettings) {
       return Promise.resolve(parseCompanionSettings(null));
     }
-    if (this.settingsInflight) return this.settingsInflight;
-    const job = (async (): Promise<CompanionSettings> => {
+    const invoke = async (): Promise<CompanionSettings> => {
       try {
         const raw = await this.serviceHost!.readSettings!();
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          throw new ToolkitCliError('OpenChamber extension settings returned an unexpected payload.', {
+            settingsError: true,
+          });
+        }
+        this.hostSettingsObserved = true;
         return parseCompanionSettings(raw);
-      } catch {
-        return parseCompanionSettings(null);
+      } catch (err) {
+        if (err instanceof ToolkitCliError) throw err;
+        // Only fall back to PATH defaults on confirmed older hosts BEFORE native settings support
+        // has ever been observed; once established, every lookup failure fails closed.
+        if (!this.hostSettingsObserved && isUnsupportedHostSettingsError(err)) {
+          return parseCompanionSettings(null);
+        }
+        throw new ToolkitCliError('Could not read OpenChamber extension settings.', {
+          settingsError: true,
+        });
       }
-    })().finally(() => {
+    };
+    if (options.timeoutMs !== undefined) {
+      return raceWithDeadline(invoke(), options.timeoutMs);
+    }
+    if (this.settingsInflight) return this.settingsInflight;
+    const job = invoke().finally(() => {
       if (this.settingsInflight === job) {
         this.settingsInflight = null;
       }
@@ -365,8 +449,8 @@ export class CompanionRunner {
     throw new ToolkitCliError(sanitizeCliError('toolkit', res), { enoent: res.enoent });
   }
 
-  async getModels(): Promise<ToolkitModelsState> {
-    const raw = await this.runToolkitJson(['model', 'list']);
+  async getModels(options: { timeoutMs?: number; settings?: CompanionSettings } = {}): Promise<ToolkitModelsState> {
+    const raw = await this.runToolkitJson(['model', 'list'], false, options);
     return parseToolkitModelsState(raw);
   }
 
@@ -394,11 +478,12 @@ export class CompanionRunner {
     this.mutationTail = new Promise<void>((r) => { release = r; });
     await prev;
     try {
+      const settings = await this.readCompanionSettings();
       const args = model === null ? ['model', 'clear', target] : ['model', 'set', target, model];
-      const raw = await this.runToolkitJson(args);
+      const raw = await this.runToolkitJson(args, false, { settings });
       const toolkit = parseToolkitModelsState(raw);
       const gen = ++this.statusGen;
-      const doctor = await this.getDoctor();
+      const doctor = await this.getDoctor({ settings });
       this.updateStatusCacheIfCurrent(gen, toolkit, doctor);
       return { toolkit, doctor, changed: { target, model } };
     } finally {
@@ -455,7 +540,11 @@ export class CompanionRunner {
     catalog: CatalogSnapshot;
   }> {
     const gen = ++this.statusGen;
-    const [toolkit, doctor] = await Promise.all([this.getModels(), this.getDoctor()]);
+    const settings = await this.readCompanionSettings();
+    const [toolkit, doctor] = await Promise.all([
+      this.getModels({ settings }),
+      this.getDoctor({ settings }),
+    ]);
     this.updateStatusCacheIfCurrent(gen, toolkit, doctor);
     const currentCatalog = this.getCatalogSnapshot();
     if (options.eagerCatalog !== false && currentCatalog.stale && !currentCatalog.loading) {
@@ -479,7 +568,11 @@ export class CompanionRunner {
       let view: GuestStatusView;
       let ok = false;
       try {
-        const [toolkit, doctor] = await Promise.all([this.getModels(), this.getDoctor()]);
+        const settings = await this.readCompanionSettings();
+        const [toolkit, doctor] = await Promise.all([
+          this.getModels({ settings }),
+          this.getDoctor({ settings }),
+        ]);
         view = buildStatusView({ toolkit, doctor });
         ok = true;
       } catch (err) {
@@ -502,27 +595,63 @@ export class CompanionRunner {
   }
 
   async runScheduledDoctorCheck(): Promise<ScheduledDoctorCheckResult> {
+    const deadlineAt = this.now() + this.scheduleDeadlineMs;
+    const remainingMs = () => deadlineAt - this.now();
+
     const prev = this.scheduleTail;
     let release!: () => void;
     this.scheduleTail = new Promise<void>((resolve) => { release = resolve; });
-    await prev;
+
     try {
-      const settings = await this.readCompanionSettings();
+      await raceWithDeadline(prev, remainingMs());
+    } catch {
+      // Queue did not clear before our deadline; release our link once prev settles without running stale work.
+      void prev.finally(release);
+      return { ok: false, status: 'deadline-exceeded', notified: false };
+    }
+
+    try {
+      let settings: CompanionSettings;
+      try {
+        settings = await this.readCompanionSettings({ timeoutMs: remainingMs() });
+      } catch (err) {
+        if (err instanceof ScheduleDeadlineError) {
+          return { ok: false, status: 'deadline-exceeded', notified: false };
+        }
+        return { ok: false, status: 'settings-error', notified: false };
+      }
       if (!settings.doctorAlerts) {
         return { ok: true, status: 'disabled', notified: false };
       }
 
+      const doctorBudget = Math.min(SCHEDULE_DOCTOR_TIMEOUT_MS, remainingMs());
+      if (doctorBudget <= 0) {
+        return { ok: false, status: 'deadline-exceeded', notified: false };
+      }
+
       let doctor: ToolkitDoctorState;
       try {
-        doctor = await this.getDoctor({ timeoutMs: SCHEDULE_DOCTOR_TIMEOUT_MS, settings });
-      } catch {
+        doctor = await raceWithDeadline(
+          this.getDoctor({ timeoutMs: doctorBudget, settings }),
+          remainingMs(),
+        );
+      } catch (err) {
+        if (err instanceof ScheduleDeadlineError || remainingMs() <= 0) {
+          return { ok: false, status: 'deadline-exceeded', notified: false };
+        }
         return { ok: false, status: 'toolkit-error', notified: false };
       }
 
       let dedupeState;
       try {
-        dedupeState = await readDoctorAlertDedupeState(this.dataDir);
+        dedupeState = await raceWithDeadline(
+          this.withDedupeLock(() => readDoctorAlertDedupeState(this.dataDir)),
+          remainingMs(),
+        );
       } catch (err) {
+        if (err instanceof ScheduleDeadlineError) {
+          return { ok: false, status: 'deadline-exceeded', notified: false };
+        }
         if (err instanceof DedupeIoError) {
           return { ok: false, status: 'dedupe-io-error', notified: false };
         }
@@ -530,14 +659,26 @@ export class CompanionRunner {
       }
 
       if (doctor.ok) {
-        if (dedupeState.lastAlertHash !== null) {
+        if (dedupeState.lastAlertHash !== null || (dedupeState.pendingAlertHash ?? null) !== null) {
+          let cancelled = false;
           try {
-            await writeDoctorAlertDedupeState(this.dataDir, {
-              v: 1,
-              lastAlertHash: null,
-              updatedAt: this.now(),
-            });
-          } catch {
+            await raceWithDeadline(
+              this.withDedupeLock(async () => {
+                if (cancelled) return;
+                await writeDoctorAlertDedupeState(this.dataDir, {
+                  v: 1,
+                  lastAlertHash: null,
+                  pendingAlertHash: null,
+                  updatedAt: this.now(),
+                });
+              }),
+              remainingMs(),
+            );
+          } catch (err) {
+            cancelled = true;
+            if (err instanceof ScheduleDeadlineError) {
+              return { ok: false, status: 'deadline-exceeded', notified: false };
+            }
             return { ok: false, status: 'dedupe-io-error', notified: false };
           }
         }
@@ -550,6 +691,7 @@ export class CompanionRunner {
       const driftHash = computeDoctorDriftHash(
         sanitizedIssues.length > 0 ? sanitizedIssues : ['doctor-unhealthy'],
       );
+      // Skip only once delivery was confirmed; a pendingAlertHash from an interrupted run is retried.
       if (dedupeState.lastAlertHash === driftHash) {
         return { ok: true, status: 'deduplicated', notified: false };
       }
@@ -558,29 +700,99 @@ export class CompanionRunner {
         return { ok: true, status: 'notify-unavailable', notified: false };
       }
 
-      // Persist dedupe state (0600, atomic) before sending so I/O failures fail closed without alert spam.
-      try {
-        await writeDoctorAlertDedupeState(this.dataDir, {
-          v: 1,
-          lastAlertHash: driftHash,
-          updatedAt: this.now(),
-        });
-      } catch {
-        return { ok: false, status: 'dedupe-io-error', notified: false };
+      // Phase 1: persist pending state (0600, atomic, serialized) before sending so I/O failures fail closed
+      // without alert spam while preserving retryability if the process exits mid-delivery.
+      {
+        let cancelled = false;
+        try {
+          await raceWithDeadline(
+            this.withDedupeLock(async () => {
+              if (cancelled) return;
+              await writeDoctorAlertDedupeState(this.dataDir, {
+                v: 1,
+                lastAlertHash: dedupeState.lastAlertHash,
+                pendingAlertHash: driftHash,
+                updatedAt: this.now(),
+              });
+            }),
+            remainingMs(),
+          );
+        } catch (err) {
+          cancelled = true;
+          if (err instanceof ScheduleDeadlineError) {
+            return { ok: false, status: 'deadline-exceeded', notified: false };
+          }
+          return { ok: false, status: 'dedupe-io-error', notified: false };
+        }
+      }
+
+      if (remainingMs() <= 0) {
+        return { ok: false, status: 'deadline-exceeded', notified: false };
       }
 
       const notification = buildDoctorAlertNotification(doctor);
+      const notifyPromise = this.serviceHost.notify(notification);
+      let delivered = false;
+      let notifyTimedOut = false;
+      let notifyThrew = false;
       try {
-        const result = await this.serviceHost.notify(notification);
-        if (!result.delivered) {
-          await writeDoctorAlertDedupeState(this.dataDir, dedupeState).catch(() => undefined);
-          return { ok: true, status: 'muted', notified: false };
+        const result = await raceWithDeadline(notifyPromise, remainingMs());
+        delivered = result.delivered;
+      } catch (err) {
+        if (err instanceof ScheduleDeadlineError) {
+          notifyTimedOut = true;
+        } else {
+          notifyThrew = true;
         }
+      }
+
+      if (notifyTimedOut) {
+        // Reconcile late notification settlement in the background through the serialized dedupe lock,
+        // committing only if pendingAlertHash still matches driftHash so newer runs are never overwritten.
+        void notifyPromise.then(
+          (lateResult) => this.withDedupeLock(async () => {
+            const latest = await readDoctorAlertDedupeState(this.dataDir).catch(() => null);
+            if (!latest || latest.pendingAlertHash !== driftHash) return;
+            await writeDoctorAlertDedupeState(this.dataDir, lateResult.delivered
+              ? { v: 1, lastAlertHash: driftHash, pendingAlertHash: null, updatedAt: this.now() }
+              : { v: 1, lastAlertHash: latest.lastAlertHash, pendingAlertHash: null, updatedAt: this.now() },
+            ).catch(() => undefined);
+          }),
+          () => undefined,
+        );
+        return { ok: false, status: 'deadline-exceeded', notified: false };
+      }
+
+      // Phase 2: commit delivered hash only after acceptance, or clear pending state; surface I/O errors.
+      const nextDedupeState = delivered
+        ? { v: 1 as const, lastAlertHash: driftHash, pendingAlertHash: null, updatedAt: this.now() }
+        : { v: 1 as const, lastAlertHash: dedupeState.lastAlertHash, pendingAlertHash: null, updatedAt: this.now() };
+      {
+        let cancelled = false;
+        try {
+          await raceWithDeadline(
+            this.withDedupeLock(async () => {
+              if (cancelled) return;
+              await writeDoctorAlertDedupeState(this.dataDir, nextDedupeState);
+            }),
+            remainingMs(),
+          );
+        } catch (err) {
+          cancelled = true;
+          if (err instanceof ScheduleDeadlineError) {
+            return { ok: false, status: 'deadline-exceeded', notified: delivered };
+          }
+          return { ok: false, status: 'dedupe-io-error', notified: delivered };
+        }
+      }
+
+      if (delivered) {
         return { ok: true, status: 'notified', notified: true };
-      } catch {
-        await writeDoctorAlertDedupeState(this.dataDir, dedupeState).catch(() => undefined);
+      }
+      if (notifyThrew) {
         return { ok: true, status: 'notify-failed', notified: false };
       }
+      return { ok: true, status: 'muted', notified: false };
     } finally {
       release();
     }
