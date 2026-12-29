@@ -1,34 +1,32 @@
-name: PR intake
+name: Maintainer PR provenance
 
 on:
   pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited, labeled, unlabeled, closed]
-  workflow_dispatch:
-    inputs:
-      pr-number:
-        description: Pull request number to refresh
-        required: true
-        type: string
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited, closed]
 
-permissions:
-  contents: read
-  pull-requests: write
-  issues: write
-  statuses: write
+permissions: {}
 
 concurrency:
-  group: pr-intake-${{ github.event.pull_request.number || inputs.pr-number }}
+  group: pr-intake-${{ github.event.pull_request.number }}
   cancel-in-progress: false
 
 jobs:
-  intake:
-    uses: mv2sa/.github/.github/workflows/pr-intake.yml@c0a8186bee5d6e5d380bf433c95d22254b6cfa1b
+  provenance:
+    uses: mv2sa/.github/.github/workflows/pr-intake.yml@a6c817303d6f9812321d26ec638ba512848cd9a5
     with:
-      pr-number: ${{ fromJSON(format('{0}', github.event.pull_request.number || inputs.pr-number)) }}
-      # This repository has no hosted /review workflow.
-      enable-review-gate: false
+      pr-number: ${{ github.event.pull_request.number }}
+      provenance-only: true
       enable-provenance-gate: true
       provenance-enforcement: "advisory"
       provenance-scope: "maintainers"
-      allowed-media-prefixes: "docs/screenshots/"
-      extra-size-excludes: "page/main.js,service/main.js"
+      enable-review-gate: false
+      require-issue: false
+      block-on-missing-issue: false
+    # GitHub checks the reusable workflow's permissions even for skipped jobs.
+    # Only the provenance job writes, and only to commit statuses.
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      statuses: write
